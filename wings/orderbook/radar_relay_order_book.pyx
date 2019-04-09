@@ -20,8 +20,6 @@ from wings.order_book_message import (
 from wings.order_book_row import OrderBookRow
 _rrob_logger = None
 
-RadarRelayOrderBookTrackingDictionary = Dict[Decimal, Dict[str, Dict[str, any]]]
-
 
 cdef class RadarRelayOrderBook(OrderBook):
 

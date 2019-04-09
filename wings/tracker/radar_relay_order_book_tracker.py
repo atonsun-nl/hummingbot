@@ -37,20 +37,14 @@ class RadarRelayOrderBookTracker(OrderBookTracker):
                  symbols: Optional[List[str]] = None):
         super().__init__(data_source_type=data_source_type)
 
-        self._order_book_diff_stream: asyncio.Queue = asyncio.Queue()
-        self._order_book_snapshot_stream: asyncio.Queue = asyncio.Queue()
         self._ev_loop: asyncio.BaseEventLoop = asyncio.get_event_loop()
         self._data_source: Optional[OrderBookTrackerDataSource] = None
+        self._order_book_snapshot_stream: asyncio.Queue = asyncio.Queue()
+        self._order_book_diff_stream: asyncio.Queue = asyncio.Queue()
         self._process_msg_deque_task: Optional[asyncio.Task] = None
-        self._saved_message_queues: Dict[str, Deque[RadarRelayOrderBookMessage]] = defaultdict(lambda: deque(maxlen=1000))
-
         self._past_diffs_windows: Dict[str, Deque] = {}
         self._order_books: Dict[str, RadarRelayOrderBook] = {}
         self._saved_message_queues: Dict[str, Deque[RadarRelayOrderBookMessage]] = defaultdict(lambda: deque(maxlen=1000))
-        self._order_book_diff_stream: asyncio.Queue = asyncio.Queue()
-        self._order_book_snapshot_stream: asyncio.Queue = asyncio.Queue()
-        self._ev_loop: asyncio.BaseEventLoop = asyncio.get_event_loop()
-        self._data_source: Optional[OrderBookTrackerDataSource] = None
         self._active_order_trackers: Dict[str, RadarRelayActiveOrderTracker] = defaultdict(RadarRelayActiveOrderTracker)
         self._symbols: Optional[List[str]] = symbols
 
