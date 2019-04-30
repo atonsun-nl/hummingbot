@@ -14,9 +14,9 @@ node {
       }
 
       stage('Build image') {
-          /* This builds the actual image; synonymous to
-          * docker build on the command line */
+          /* Build docker image */
 
+          // Compose version label
           sh 'git rev-parse HEAD > commit'
           def commit = readFile('commit').trim()
           def version = readFile('hummingbot/VERSION').trim()
@@ -36,15 +36,12 @@ node {
       }
 
       stage('Push image') {
-          /* Finally, we'll push the image with two tags:
-          * First, the incremental build number from Jenkins
-          * Second, the 'latest' tag.
-          * Pushing multiple tags is cheap, as all the layers are reused. */
+          /* Push docker image */
           docker.withRegistry('https://registry.hub.docker.com', 'docker-hub-credentials') {
               app.push("${tag}-${env.BUILD_NUMBER}")
               app.push("${tag}")
           }
-          def description = ":docker: Successfully pushed to `${dockerTag}`"
+          def description = "Successfully pushed to `${dockerTag}`"
           discordSend (webhookURL: env.DISCORD_URL, description: description, result: 'SUCCESS')
       }
     } catch (c) {
@@ -72,7 +69,7 @@ def notifyBuild(String buildStatus = 'STARTED') {
     result = 'SUCCESS'
   }
 
-  def subject = ":docker: ${buildStatus}: Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]'"
+  def subject = "${buildStatus}: Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]'"
   def description = "${subject} (${env.BUILD_URL})"
 
   // Send notifications
