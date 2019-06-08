@@ -58,8 +58,8 @@ class PureMarketMakingUnitTest(unittest.TestCase):
         self.bid_threshold = 0.01
         self.ask_threshold = 0.01
         self.cancel_order_wait_time = 45
-        self.maker_data.set_balanced_order_book(mid_price= self.mid_price, min_price= 1,
-                                                max_price= 200, price_step_size= 1, volume_step_size= 10)
+        self.maker_data.set_balanced_order_book(mid_price=self.mid_price, min_price=1,
+                                                max_price=200, price_step_size=1, volume_step_size=10)
         self.maker_market.add_data(self.maker_data)
         self.maker_market.set_balance("COINALPHA", 500)
         self.maker_market.set_balance("WETH", 500)
