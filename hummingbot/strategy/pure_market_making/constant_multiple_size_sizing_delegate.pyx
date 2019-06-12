@@ -6,7 +6,7 @@ from .data_types import SizingProposal
 from .pure_market_making_v2 cimport PureMarketMakingStrategyV2
 
 
-cdef class ConstantSizeSizingDelegate(OrderSizingDelegate):
+cdef class ConstantMultipleSizeSizingDelegate(OrderSizingDelegate):
     def __init__(self, order_size: float, number_of_orders:int):
         super().__init__()
         self._order_size = order_size
@@ -47,8 +47,8 @@ cdef class ConstantSizeSizingDelegate(OrderSizingDelegate):
         return SizingProposal(
             ([per_order_size] * self.number_of_orders
              if quote_asset_balance > required_quote_asset_balance and not has_active_bid
-             else 0.0),
+             else [0.0]),
             ([per_order_size] * self.number_of_orders
              if base_asset_balance > self.order_size and not has_active_ask else
-             0.0)
+             [0.0])
         )
