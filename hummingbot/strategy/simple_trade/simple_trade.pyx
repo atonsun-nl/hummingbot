@@ -17,7 +17,7 @@ from hummingbot.market.market_base import (
     OrderType,
     TradeType
 )
-from hummingbot.strategy.market_symbol_pair import MarketSymbolPair
+from hummingbot.strategy.market_trading_pair_tuple import MarketTradingPairTuple
 from hummingbot.strategy.strategy_base import StrategyBase
 from libc.stdint cimport int64_t
 from hummingbot.core.data_type.order_book cimport OrderBook
@@ -47,7 +47,7 @@ cdef class SimpleTradeStrategy(StrategyBase):
         return ds_logger
 
     def __init__(self,
-                 market_infos: List[MarketSymbolPair],
+                 market_infos: List[MarketTradingPairTuple],
                  order_type: str = "limit",
                  order_price: Optional[Decimal] = None,
                  cancel_order_wait_time: Optional[float] = 60.0,
@@ -103,7 +103,7 @@ cdef class SimpleTradeStrategy(StrategyBase):
         return self._sb_order_tracker.in_flight_cancels
 
     @property
-    def market_info_to_active_orders(self) -> Dict[MarketSymbolPair, List[LimitOrder]]:
+    def market_info_to_active_orders(self) -> Dict[MarketTradingPairTuple, List[LimitOrder]]:
         return self._sb_order_tracker.market_pair_to_active_orders
 
     @property
@@ -280,6 +280,7 @@ cdef class SimpleTradeStrategy(StrategyBase):
                 if self._is_buy:
                     order_id = self.c_buy_with_specific_market(market_info,
                                                                amount=quantized_amount)
+
                     self.logger().info("Market buy order has been executed")
                 else:
                     order_id = self.c_sell_with_specific_market(market_info,
@@ -321,7 +322,6 @@ cdef class SimpleTradeStrategy(StrategyBase):
             set cancel_order_ids = set()
 
         if self._place_orders:
-
             # If current timestamp is greater than the start timestamp + time delay place orders
             if self._current_timestamp > self._start_timestamp + self._time_delay:
 
