@@ -1,4 +1,4 @@
-# Adding Exchange Connectors
+# Introduction - Connectors
 
 ## What are connectors?
 
