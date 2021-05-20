@@ -1,5 +1,5 @@
-from decimal import Decimal
 from datetime import datetime
+from decimal import Decimal
 import logging
 from typing import (
     List,
@@ -245,12 +245,17 @@ class Dev4TwapTradeStrategy(StrategyPyBase):
 
         :param timestamp: current tick timestamp
         """
+        current_tick = (timestamp // self._status_report_interval)
+        last_tick = (self._last_timestamp // self._status_report_interval)
+        should_report_warnings = current_tick > last_tick
+
         try:
             if not self._all_markets_ready:
                 self._all_markets_ready = all([market.ready for market in self.active_markets])
                 if not self._all_markets_ready:
                     # Markets not ready yet. Don't do anything.
-                    self.logger().warning("Markets are not ready. No market making trades are permitted.")
+                    if should_report_warnings:
+                        self.logger().warning("Markets are not ready. No market making trades are permitted.")
                     return
 
             if not all([market.network_status is NetworkStatus.CONNECTED for market in self.active_markets]):
@@ -282,25 +287,25 @@ class Dev4TwapTradeStrategy(StrategyPyBase):
                 if self._order_type == "market":
                     if self._is_buy:
                         order_id = self.buy_with_specific_market(market_info,
-                                                                 amount = quantized_amount)
+                                                                 amount=quantized_amount)
                         self.logger().info("Market buy order has been executed")
                     else:
                         order_id = self.sell_with_specific_market(market_info,
-                                                                  amount = quantized_amount)
+                                                                  amount=quantized_amount)
                         self.logger().info("Market sell order has been executed")
                 else:
                     if self._is_buy:
                         order_id = self.buy_with_specific_market(market_info,
-                                                                 amount = quantized_amount,
-                                                                 order_type = OrderType.LIMIT,
-                                                                 price = quantized_price)
+                                                                 amount=quantized_amount,
+                                                                 order_type=OrderType.LIMIT,
+                                                                 price=quantized_price)
                         self.logger().info("Limit buy order has been placed")
 
                     else:
                         order_id = self.sell_with_specific_market(market_info,
-                                                                  amount = quantized_amount,
-                                                                  order_type = OrderType.LIMIT,
-                                                                  price = quantized_price)
+                                                                  amount=quantized_amount,
+                                                                  order_type=OrderType.LIMIT,
+                                                                  price=quantized_price)
                         self.logger().info("Limit sell order has been placed")
                     self._time_to_cancel[order_id] = self.current_timestamp + self._cancel_order_wait_time
 
