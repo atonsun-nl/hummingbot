@@ -1,23 +1,37 @@
-# How to update Hummingbot
+# Update Version
+
+## Update via Binary
+
+Uninstall Hummingbot locally from your computer, then download and install the latest version from the website https://hummingbot.io/download/
 
 ## Update via Docker
 
-We regularly update Hummingbot (see [Release Notes](/release-notes/)) and recommend users to regularly update their installations to get the latest version of the software.  
+Hummingbot is regularly updated each month (see [Release Notes](/release-notes/overview)) and recommends users to periodically update their installations to get the latest version of the software.
 
-Updating to the latest docker image (e.g. `coinalpha/hummingbot:latest`) requires users to (1) delete any instances of Hummingbot using that image, (2) delete the old image, and (3) recreate the Hummingbot instance:
+Updating to the latest docker image (e.g. `coinalpha/hummingbot:latest`)
 
-```bash tab="Script"
-# 1) Download update script
+!!! note
+    Make sure to stop all the containers using the same image first  before running the `./update.sh` script.
+
+Scripts
+
+```Script
+# 1) Remove old script
+rm -rf update.sh
+
+# 2) Download update script
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/docker-commands/update.sh
 
-# 2) Enable script permissions
+# 3) Enable script permissions
 chmod a+x update.sh
 
-# 3) Run script to update hummingbot
+# 4) Run script to update hummingbot
 ./update.sh
 ```
 
-```bash tab="Detailed Commands"
+Manual
+
+```Manual
 # 1) Delete instance
 docker rm hummingbot-instance
 
@@ -34,8 +48,7 @@ docker run -it \
 coinalpha/hummingbot:latest
 ```
 
-
-## Update from source
+## Update from Source
 
 Download the latest code from GitHub:
 

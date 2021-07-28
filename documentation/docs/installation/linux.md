@@ -1,19 +1,28 @@
-# Linux Installation Using Docker
+# Linux
 
-You can install Docker and/or Hummingbot by selecting ***either*** of the following options from the tabs below:
+You can install Docker and/or Hummingbot by selecting **_either_** of the following options from the tabs below:
 
-1. **Easy Install**: download and use automated install scripts.
-2. **Manual Installation**: run install commands manually.
+- **Scripts**: download and use automated install scripts.
+- **Manual**: run install commands manually.
+
+!!! info
+    Recommended for Developers Only — installation using Docker is more efficient for running Hummingbot. Installing from source is only recommended for developers who want to access and modify the software code.
+
+Or prepare your development environment and get started developing for Hummingbot.
 
 ## Ubuntu
 
-*Supported versions: 16.04 LTS, 18.04 LTS, 19.04*
+### Install via Docker
 
-#### Step 1: Install Docker
+_Supported versions: 16.04 LTS, 18.04 LTS, 19.04_
+
+1. Install Docker
 
 Skip this step if you already have Docker installed. Run the following commands:
 
-```bash tab="Option 1: Easy Install"
+Scripts
+
+```Scripts
 # 1) Download Docker install script
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/install-docker/install-docker-ubuntu.sh
 
@@ -24,7 +33,9 @@ chmod a+x install-docker-ubuntu.sh
 ./install-docker-ubuntu.sh
 ```
 
-```bash tab="Option 2: Manual Installation"
+Manual
+
+```Manual
 # 1) Update Ubuntu's database of software
 sudo apt-get update
 
@@ -35,24 +46,26 @@ sudo apt-get install -y tmux
 sudo apt install -y docker.io
 
 # 4) Start and Automate Docker
-sudo systemctl start docker && sudo systemctl enable docker 
+sudo systemctl start docker && sudo systemctl enable docker
 
 # 5) Change permissions for docker (optional)
 # Allow docker commands without requiring sudo prefix
-sudo usermod -a -G docker $USER 
+sudo usermod -a -G docker $USER
 
 # 6) Close terminal
 exit
 ```
 
-!!! warning "Please Restart terminal"
-    Close and restart your terminal window to enable the correct permissions for `docker` command before proceeding to [Step 2](#step-2-install-hummingbot).
+!!! warning
+    Please restart terminal — close and restart your terminal window to enable the correct permissions for `docker` command before proceeding to next step.
 
-#### Step 2: Install Hummingbot
+2. Install Hummingbot
 
 Run the following commands:
 
-```bash tab="Option 1: Easy Install"
+Scripts
+
+```Scripts
 # 1) Download Hummingbot install, start, and update script
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/docker-commands/create.sh
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/docker-commands/start.sh
@@ -65,7 +78,9 @@ chmod a+x *.sh
 ./create.sh
 ```
 
-```bash tab="Option 2: Manual Installation"
+Manual
+
+```Manual
 # 1) Create folder for your new instance
 mkdir hummingbot_files
 
@@ -86,15 +101,65 @@ docker run -it \
 coinalpha/hummingbot:latest
 ```
 
+### Install from Source
+
+_Supported versions: 16.04 LTS, 18.04 LTS, 19.04_
+
+Scripts
+
+```Scripts
+# 1) Download install script
+wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/install-from-source/install-source-ubuntu.sh
+
+# 2) Enable script permissions
+chmod a+x install-source-ubuntu.sh
+
+# 3) Run installation
+./install-source-ubuntu.sh
+```
+
+Manual
+
+```Manual
+# 1) Install dependencies
+sudo apt-get update
+sudo apt-get install -y build-essential
+
+# 2) Install Miniconda3
+wget https://repo.continuum.io/miniconda/Miniconda3-latest-Linux-x86_64.sh
+sh Miniconda3-latest-Linux-x86_64.sh
+
+# 3) Reload .bashrc to register "conda" command
+exec bash
+
+# 4) Clone Hummingbot
+git clone https://github.com/CoinAlpha/hummingbot.git
+
+# 5) Install Hummingbot
+cd hummingbot && ./clean && ./install
+
+# 6) Activate environment and compile code
+conda activate hummingbot && ./compile
+
+# 7) Start Hummingbot
+bin/hummingbot.py
+```
+
+After installing Hummingbot from source, see [Launch Hummingbot from source](/operation/launch-exit/) for instructions on how to start and run Hummingbot from source.
+
 ## Debian
 
-*Supported version: Debian GNU/Linux 9*
+### Install via Docker
 
-#### Step 1: Install Docker
+_Supported version: Debian GNU/Linux 9_
+
+1. Install Docker
 
 Skip this step if you already have Docker installed. Run the following commands:
 
-```bash tab="Option 1: Easy Install"
+Scripts
+
+```Scripts
 # 1) Download Docker install script
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/install-docker/install-docker-debian.sh
 
@@ -105,7 +170,9 @@ chmod a+x install-docker-debian.sh
 ./install-docker-debian.sh
 ```
 
-```bash tab="Option 2: Manual Installation"
+Manual
+
+```Manual
 # 1) Update package database
 sudo apt update
 
@@ -126,17 +193,18 @@ sudo usermod -a -G docker $USER
 
 # 6) Close terminal
 exit
-```  
-  
-!!! warning "Please Restart terminal"
-    Close and restart your terminal window to enable the correct permissions for `docker` command before proceeding to [Step 2](#step-2-install-hummingbot_1).  
+```
 
+!!! warning
+    Please restart terminal — close and restart your terminal window to enable the correct permissions for `docker` command before proceeding to next step.
 
-#### Step 2: Install Hummingbot
+2. Install Hummingbot
 
 Run the following commands:
 
-```bash tab="Option 1: Easy Install"
+Scripts
+
+```Scripts
 # 1) Download Hummingbot install, start, and update script
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/docker-commands/create.sh
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/docker-commands/start.sh
@@ -149,7 +217,9 @@ chmod a+x *.sh
 ./create.sh
 ```
 
-```bash tab="Option 2: Manual Installation"
+Manual
+
+```Manual
 # 1) Create folder for your new instance
 mkdir hummingbot_files
 
@@ -170,15 +240,65 @@ docker run -it \
 coinalpha/hummingbot:latest
 ```
 
+### Install from Source
+
+_Supported version: Debian GNU/Linux 9_
+
+Scripts
+
+```Scripts
+# 1) Download install script
+wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/install-from-source/install-source-debian.sh
+
+# 2) Enable script permissions
+chmod a+x install-source-debian.sh
+
+# 3) Run installation
+./install-source-debian.sh
+```
+
+Manual
+
+```Manual
+# 1) Install dependencies
+sudo apt-get update
+sudo apt-get install -y build-essential git
+
+# 2) Install Miniconda3
+wget https://repo.continuum.io/miniconda/Miniconda3-latest-Linux-x86_64.sh
+bash Miniconda3-latest-Linux-x86_64.sh
+
+# 3) Reload .bashrc to register "conda" command
+exec bash
+
+# 4) Clone Hummingbot
+git clone https://github.com/CoinAlpha/hummingbot.git
+
+# 5) Install Hummingbot
+cd hummingbot && ./clean && ./install
+
+# 6) Activate environment and compile code
+conda activate hummingbot && ./compile
+
+# 7) Start Hummingbot
+bin/hummingbot.py
+```
+
+After installing Hummingbot from source, see [Launch Hummingbot from source](/operation/launch-exit/) for instructions on how to start and run Hummingbot from source.
+
 ## CentOS
 
-*Supported version: 7*
+### Install via Docker
 
-#### Step 1: Install Docker
+_Supported version: 7_
+
+1. Install Docker
 
 Skip this step if you already have Docker installed. Run the following commands:
 
-```bash tab="Option 1: Easy Install"
+Scripts
+
+```Scripts
 # 1) Download Docker install script
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/install-docker/install-docker-centos.sh
 
@@ -189,7 +309,9 @@ chmod a+x install-docker-centos.sh
 ./install-docker-centos.sh
 ```
 
-```bash tab="Option 2: Manual Installation"
+Manual
+
+```Manual
 # 1) Update package database
 sudo yum check-update
 
@@ -197,7 +319,7 @@ sudo yum check-update
 sudo yum -y install tmux
 
 # 3) Install Docker
-curl -fsSL https://get.docker.com/ | sh 
+curl -fsSL https://get.docker.com/ | sh
 
 # 4) Start and Automate Docker
 sudo systemctl start docker && sudo systemctl enable docker
@@ -209,16 +331,17 @@ sudo usermod -a -G docker $USER
 # 6) Close terminal
 exit
 ```
-  
-!!! warning "Please Restart terminal"
-    Close and restart your terminal window to enable the correct permissions for `docker` command before proceeding to [Step 2](#step-2-install-hummingbot_2).  
 
+!!! warning
+    Please restart terminal — Close and restart your terminal window to enable the correct permissions for `docker` command before proceeding to next step.
 
-#### Step 2: Install Hummingbot
+2. Install Hummingbot
 
 Run the following commands:
 
-```bash tab="Option 1: Easy Install"
+Scripts
+
+```Scripts
 # 1) Download Hummingbot install, start, and update script
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/docker-commands/create.sh
 wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/docker-commands/start.sh
@@ -231,7 +354,9 @@ chmod a+x *.sh
 ./create.sh
 ```
 
-```bash tab="Option 2: Manual Installation"
+Manual
+
+```Manual
 # 1) Create folder for your new instance
 mkdir hummingbot_files
 
@@ -252,35 +377,51 @@ docker run -it \
 coinalpha/hummingbot:latest
 ```
 
-## Running Hummingbot in the background
+### Install from Source
 
-Press keys `Ctrl+P` then `Ctrl+Q` in sequence to detach from Docker i.e. return to command line. This exits out of Hummingbot without shutting down the container instance.
+_Supported version: 7_
 
-## Starting Hummingbot running in the background
+Scripts
 
-Use the start script by running the command `./start.sh` to attach to a Hummingbot instance running in the background.
-    
-## Install a previous Hummingbot version
+```Scripts
+# 1) Download install script
+wget https://raw.githubusercontent.com/CoinAlpha/hummingbot/development/installation/install-from-source/install-source-centos.sh
 
-A previous version can be installed when creating a Hummingbot instance.
+# 2) Enable script permissions
+chmod a+x install-source-centos.sh
 
-```bash
-# 1) Run the script to create a hummingbot instance
-./create.sh 
-
-# 2) Specify the version to be installed when prompted
-
-** ✏️  Creating a new Hummingbot instance **
-
-ℹ️  Press [enter] for default values.
-
-➡️  Enter Hummingbot version: [latest|development] (default = "latest")
-
+# 3) Run installation
+./install-source-centos.sh
 ```
 
- For example, enter `version-0.16.0`. The versions are listed here in [Hummingbot Tags](https://hub.docker.com/r/coinalpha/hummingbot/tags).
+Manual
 
-----
+```Manual
+# 1) Install dependencies
+sudo yum install -y wget bzip2 git
+sudo yum groupinstall -y 'Development Tools'
+
+# 2) Install Miniconda3
+wget https://repo.continuum.io/miniconda/Miniconda3-latest-Linux-x86_64.sh
+sh Miniconda3-latest-Linux-x86_64.sh
+
+# 3) Reload .bashrc to register "conda" command
+exec bash
+
+# 4) Clone Hummingbot
+git clone https://github.com/CoinAlpha/hummingbot.git
+
+# 5) Install Hummingbot
+cd hummingbot && ./clean && ./install
+
+# 6) Activate environment and compile code
+conda activate hummingbot && ./compile
+
+# 7) Start Hummingbot
+bin/hummingbot.py
+```
+
+After installing Hummingbot from source, see [Launch Hummingbot from source](/operation/launch-exit/) for instructions on how to start and run Hummingbot from source.
 
 ## Developer Notes
 
