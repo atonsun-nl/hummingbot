@@ -1,7 +1,4 @@
----
-title: "Contributing Guidelines"
-description: General guidelines when contributing to the Hummingbot repository
----
+# Contribution Guidelines
 
 All contributors should adhere to the code conventions used in the Hummingbot repository. The guidelines are outlined below.
 
@@ -85,7 +82,7 @@ Make a clear pull request from your fork and branch to the upstream development 
 
 It is important to check **Allow edits by maintainers** for the Hummingbot team to update your branch with `development` whenever needed.
 
-![Creating a pull request](/img/pull-request-sample.png)
+![Creating a pull request](/assets/img/pull-request-sample.png)
 
 If the development team requests changes, you should make more commits to your branch to address these, then follow this process again from rebasing onwards.
 
