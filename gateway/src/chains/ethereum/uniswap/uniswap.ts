@@ -6,6 +6,7 @@ import { UniswapConfig } from './uniswap.config';
 import {
   CurrencyAmount,
   Fetcher,
+  Percent,
   Router,
   Token,
   TokenAmount,
@@ -13,7 +14,6 @@ import {
 } from '@uniswap/sdk';
 import { logger } from '../../../services/logger';
 import routerAbi from './uniswap_v2_router_abi.json';
-
 export interface ExpectedTrade {
   trade: Trade;
   expectedAmount: CurrencyAmount;
@@ -73,6 +73,14 @@ export class Uniswap {
     return this._uniswapRouter;
   }
 
+  getSlippagePercentage(allowedSlippage: string): Percent {
+    const nd = allowedSlippage.match(ConfigManager.percentRegexp);
+    if (nd) return new Percent(nd[1], nd[2]);
+    throw new Error(
+      'Encountered a malformed percent string in the config for ALLOWED_SLIPPAGE.'
+    );
+  }
+
   // get the expected amount of token out, for a given pair and a token amount in.
   // this only considers direct routes.
   async priceSwapIn(
@@ -101,7 +109,7 @@ export class Uniswap {
       `Best trade for ${tokenIn.address}-${tokenOut.address}: ${trades[0]}`
     );
     const expectedAmount = trades[0].minimumAmountOut(
-      ConfigManager.getUniswapAllowedSlippagePercentage(ConfigManager.config)
+      this.getSlippagePercentage(ConfigManager.config.UNISWAP_ALLOWED_SLIPPAGE)
     );
     return { trade: trades[0], expectedAmount };
   }
@@ -136,7 +144,7 @@ export class Uniswap {
     );
 
     const expectedAmount = trades[0].maximumAmountIn(
-      ConfigManager.getUniswapAllowedSlippagePercentage(ConfigManager.config)
+      this.getSlippagePercentage(ConfigManager.config.UNISWAP_ALLOWED_SLIPPAGE)
     );
     return { trade: trades[0], expectedAmount };
   }
@@ -153,8 +161,8 @@ export class Uniswap {
     const result = Router.swapCallParameters(trade, {
       ttl: ConfigManager.config.UNISWAP_TTL,
       recipient: wallet.address,
-      allowedSlippage: ConfigManager.getUniswapAllowedSlippagePercentage(
-        ConfigManager.config
+      allowedSlippage: this.getSlippagePercentage(
+        ConfigManager.config.UNISWAP_ALLOWED_SLIPPAGE
       ),
     });
 
