@@ -8,8 +8,8 @@
         "^\\w+$": {
           "type": "object",
           "properties": {
-            "chainID": { "type":  "integer" },
-            "nodeURL": { "type":  "string" },
+            "chainID": { "type": "integer" },
+            "nodeURL": { "type": "string" },
             "nativeCurrencySymbol": { "type": "string" }
           },
           "required": ["chainID", "nodeURL"],
