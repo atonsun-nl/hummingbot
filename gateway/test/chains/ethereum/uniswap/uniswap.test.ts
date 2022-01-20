@@ -1,5 +1,5 @@
 jest.useFakeTimers();
-import { NewUniswap } from '../../../../src/connectors/uniswap/new_uniswap';
+import { Uniswap } from '../../../../src/connectors/uniswap/uniswap';
 import { patch, unpatch } from '../../../services/patch';
 import {
   Fetcher,
@@ -11,10 +11,10 @@ import {
   TradeType,
 } from '@uniswap/sdk';
 import { BigNumber } from 'ethers';
-import { NewEthereum } from '../../../../src/chains/ethereum/new_ethereum';
+import { Ethereum } from '../../../../src/chains/ethereum/ethereum';
 
-let ethereum: NewEthereum;
-let uniswap: NewUniswap;
+let ethereum: Ethereum;
+let uniswap: Uniswap;
 
 const WETH = new Token(
   3,
@@ -30,9 +30,9 @@ const DAI = new Token(
 );
 
 beforeAll(async () => {
-  ethereum = NewEthereum.getInstance('kovan');
+  ethereum = Ethereum.getInstance('kovan');
   await ethereum.init();
-  uniswap = NewUniswap.getInstance('ethereum', 'kovan');
+  uniswap = Uniswap.getInstance('ethereum', 'kovan');
   await uniswap.init();
 });
 
@@ -56,6 +56,7 @@ const patchTrade = (key: string, error?: Error) => {
       new TokenAmount(WETH, '2000000000000000000'),
       new TokenAmount(DAI, '1000000000000000000')
     );
+    console.log('el WETH_DAI es', WETH_DAI)
     const DAI_TO_WETH = new Route([WETH_DAI], DAI);
     return [
       new Trade(
