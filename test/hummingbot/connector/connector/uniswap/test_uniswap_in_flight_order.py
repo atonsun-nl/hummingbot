@@ -24,7 +24,7 @@ class UniswapInFlightOrderTests(TestCase):
             "creation_timestamp": 1640001112
         }
 
-        order = UniswapInFlightOrder._basic_from_json(json)
+        order = UniswapInFlightOrder.from_json(json)
 
         self.assertEqual(json["client_order_id"], order.client_order_id)
         self.assertEqual(json["exchange_order_id"], order.exchange_order_id)

@@ -20,7 +20,7 @@ class PerpetualFinanceInFlightOrderTests(TestCase):
             initial_state="OPEN",
             leverage=1,
             position="Position",
-            creation_timestamp=1640001112
+            creation_timestamp=1640001112.0
         )
 
         expected_json = {
@@ -57,7 +57,7 @@ class PerpetualFinanceInFlightOrderTests(TestCase):
             "executed_amount_quote": "110",
             "fee_asset": "BNB",
             "fee_paid": "10",
-            "creation_timestamp": 1640001112,
+            "creation_timestamp": 1640001112.0,
             "leverage": 1,
             "position": "Position",
         }
