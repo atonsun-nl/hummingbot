@@ -8,8 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from aioresponses.core import aioresponses
 from bidict import bidict
 
-import hummingbot.connector.exchange.binance.binance_constants as CONSTANTS
-import hummingbot.connector.exchange.binance.binance_web_utils as web_utils
+from hummingbot.connector.exchange.binance import binance_constants as CONSTANTS, binance_web_utils as web_utils
 from hummingbot.connector.exchange.binance.binance_api_order_book_data_source import BinanceAPIOrderBookDataSource
 from hummingbot.connector.time_synchronizer import TimeSynchronizer
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
@@ -329,56 +328,42 @@ class BinanceAPIOrderBookDataSourceUnitTests(unittest.TestCase):
         self.assertEqual(0, len(result))
 
     @aioresponses()
-    def test_get_snapshot_successful(self, mock_api):
+    def test_get_new_order_book_successful(self, mock_api):
         url = web_utils.public_rest_url(path_url=CONSTANTS.SNAPSHOT_PATH_URL, domain=self.domain)
         regex_url = re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?"))
 
-        mock_api.get(regex_url, body=json.dumps(self._snapshot_response()))
+        resp = self._snapshot_response()
 
-        result: Dict[str, Any] = self.async_run_with_timeout(
-            self.data_source.get_snapshot(self.trading_pair)
+        mock_api.get(regex_url, body=json.dumps(resp))
+
+        order_book: OrderBook = self.async_run_with_timeout(
+            self.data_source.get_new_order_book(self.trading_pair)
         )
 
-        self.assertEqual(self._snapshot_response(), result)
+        expected_update_id = resp["lastUpdateId"]
+
+        self.assertEqual(expected_update_id, order_book.snapshot_uid)
+        bids = list(order_book.bid_entries())
+        asks = list(order_book.ask_entries())
+        self.assertEqual(1, len(bids))
+        self.assertEqual(4, bids[0].price)
+        self.assertEqual(431, bids[0].amount)
+        self.assertEqual(expected_update_id, bids[0].update_id)
+        self.assertEqual(1, len(asks))
+        self.assertEqual(4.000002, asks[0].price)
+        self.assertEqual(12, asks[0].amount)
+        self.assertEqual(expected_update_id, asks[0].update_id)
 
     @aioresponses()
-    def test_get_snapshot_catch_exception(self, mock_api):
+    def test_get_new_order_book_raises_exception(self, mock_api):
         url = web_utils.public_rest_url(path_url=CONSTANTS.SNAPSHOT_PATH_URL, domain=self.domain)
         regex_url = re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?"))
 
         mock_api.get(regex_url, status=400)
         with self.assertRaises(IOError):
             self.async_run_with_timeout(
-                self.data_source.get_snapshot(self.trading_pair)
+                self.data_source.get_new_order_book(self.trading_pair)
             )
-
-    @aioresponses()
-    def test_get_new_order_book(self, mock_api):
-        url = web_utils.public_rest_url(path_url=CONSTANTS.SNAPSHOT_PATH_URL, domain=self.domain)
-        regex_url = re.compile(f"^{url}".replace(".", r"\.").replace("?", r"\?"))
-
-        mock_response: Dict[str, Any] = {
-            "lastUpdateId": 1,
-            "bids": [
-                [
-                    "4.00000000",
-                    "431.00000000"
-                ]
-            ],
-            "asks": [
-                [
-                    "4.00000200",
-                    "12.00000000"
-                ]
-            ]
-        }
-        mock_api.get(regex_url, body=json.dumps(mock_response))
-
-        result: OrderBook = self.async_run_with_timeout(
-            self.data_source.get_new_order_book(self.trading_pair)
-        )
-
-        self.assertEqual(1, result.snapshot_uid)
 
     @patch("aiohttp.ClientSession.ws_connect", new_callable=AsyncMock)
     def test_listen_for_subscriptions_subscribes_to_trades_and_order_diffs(self, ws_connect_mock):
@@ -512,16 +497,12 @@ class BinanceAPIOrderBookDataSourceUnitTests(unittest.TestCase):
 
         msg_queue: asyncio.Queue = asyncio.Queue()
 
-        try:
-            self.listening_task = self.ev_loop.create_task(
-                self.data_source.listen_for_trades(self.ev_loop, msg_queue)
-            )
-        except asyncio.CancelledError:
-            pass
+        self.listening_task = self.ev_loop.create_task(
+            self.data_source.listen_for_trades(self.ev_loop, msg_queue))
 
         msg: OrderBookMessage = self.async_run_with_timeout(msg_queue.get())
 
-        self.assertTrue(12345, msg.trade_id)
+        self.assertEqual(12345, msg.trade_id)
 
     def test_listen_for_order_book_diffs_cancelled(self):
         mock_queue = AsyncMock()
@@ -567,12 +548,8 @@ class BinanceAPIOrderBookDataSourceUnitTests(unittest.TestCase):
 
         msg_queue: asyncio.Queue = asyncio.Queue()
 
-        try:
-            self.listening_task = self.ev_loop.create_task(
-                self.data_source.listen_for_order_book_diffs(self.ev_loop, msg_queue)
-            )
-        except asyncio.CancelledError:
-            pass
+        self.listening_task = self.ev_loop.create_task(
+            self.data_source.listen_for_order_book_diffs(self.ev_loop, msg_queue))
 
         msg: OrderBookMessage = self.async_run_with_timeout(msg_queue.get())
 
