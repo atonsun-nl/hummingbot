@@ -13,19 +13,24 @@ import {
   getTickers,
   settleFunds,
 } from '../../../src/connectors/serum/serum.controllers';
-import { getNewOrderTemplate } from './fixtures/dummy';
 import { default as config } from '../../connectors/serum/fixtures/serumConfig';
 import { unpatch } from '../../services/patch';
+import { getNewOrderTemplate } from './fixtures/dummy';
+import { default as patchesInitializer } from './fixtures/patches';
 
 jest.setTimeout(1000000);
 
 let solana: Solana;
 let serum: Serum;
 
+let patches: any;
+
 beforeAll(async () => {
   solana = await Solana.getInstance(config.serum.network);
 
   serum = await Serum.getInstance(config.serum.chain, config.serum.network);
+
+  patches = patchesInitializer(solana, serum);
 });
 
 afterEach(() => {
@@ -155,7 +160,7 @@ describe('Full Flow', () => {
   it('cancelOpenOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await cancelOpenOrders(solana, serum, request);
   });
@@ -172,12 +177,14 @@ describe('Full Flow', () => {
   it('getOpenOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOpenOrders(solana, serum, request);
   });
 
   it('createOrder [0]', async () => {
+    patches.solana.getKeypair();
+
     request = {
       ...commonParameters,
       order: (() => {
@@ -190,6 +197,8 @@ describe('Full Flow', () => {
   });
 
   it('createOrders [1, 2, 3, 4, 5, 6, 7]', async () => {
+    patches.solana.getKeypair();
+
     request = {
       ...commonParameters,
       orders: [
@@ -239,7 +248,7 @@ describe('Full Flow', () => {
       ...commonParameters,
       order: {
         id: orderIds[0],
-        ownerAddress: config.solana.wallet.owner.address,
+        ownerAddress: config.solana.wallet.owner.publicKey,
       },
     };
     response = await getOpenOrders(solana, serum, request);
@@ -250,7 +259,7 @@ describe('Full Flow', () => {
       ...commonParameters,
       order: {
         id: orderIds[1],
-        ownerAddress: config.solana.wallet.owner.address,
+        ownerAddress: config.solana.wallet.owner.publicKey,
       },
     };
     response = await getOrders(solana, serum, request);
@@ -262,7 +271,7 @@ describe('Full Flow', () => {
       orders: [
         {
           ids: orderIds.slice(2, 4),
-          ownerAddress: config.solana.wallet.owner.address,
+          ownerAddress: config.solana.wallet.owner.publicKey,
         },
       ],
     };
@@ -275,7 +284,7 @@ describe('Full Flow', () => {
       orders: [
         {
           ids: orderIds.slice(4, 6),
-          ownerAddress: config.solana.wallet.owner.address,
+          ownerAddress: config.solana.wallet.owner.publicKey,
         },
       ],
     };
@@ -285,7 +294,7 @@ describe('Full Flow', () => {
   it('getOpenOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOpenOrders(solana, serum, request);
   });
@@ -293,7 +302,7 @@ describe('Full Flow', () => {
   it('getOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOrders(solana, serum, request);
   });
@@ -303,7 +312,7 @@ describe('Full Flow', () => {
       ...commonParameters,
       order: {
         id: orderIds[0],
-        ownerAddress: config.solana.wallet.owner.address,
+        ownerAddress: config.solana.wallet.owner.publicKey,
         marketName: marketName,
       },
     };
@@ -315,7 +324,7 @@ describe('Full Flow', () => {
       ...commonParameters,
       order: {
         id: orderIds[1],
-        ownerAddress: config.solana.wallet.owner.address,
+        ownerAddress: config.solana.wallet.owner.publicKey,
         marketName: marketName,
       },
     };
@@ -387,7 +396,7 @@ describe('Full Flow', () => {
   it('getFilledOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getFilledOrders(solana, serum, request);
   });
@@ -398,7 +407,7 @@ describe('Full Flow', () => {
       orders: [
         {
           ids: orderIds.slice(2, 4),
-          ownerAddress: config.solana.wallet.owner.address,
+          ownerAddress: config.solana.wallet.owner.publicKey,
           marketName: marketName,
         },
       ],
@@ -412,7 +421,7 @@ describe('Full Flow', () => {
       orders: [
         {
           ids: orderIds.slice(4, 6),
-          ownerAddress: config.solana.wallet.owner.address,
+          ownerAddress: config.solana.wallet.owner.publicKey,
           marketName: marketName,
         },
       ],
@@ -426,7 +435,7 @@ describe('Full Flow', () => {
       orders: [
         {
           ids: orderIds.slice(2, 4),
-          ownerAddress: config.solana.wallet.owner.address,
+          ownerAddress: config.solana.wallet.owner.publicKey,
         },
       ],
     };
@@ -439,7 +448,7 @@ describe('Full Flow', () => {
       orders: [
         {
           ids: orderIds.slice(4, 6),
-          ownerAddress: config.solana.wallet.owner.address,
+          ownerAddress: config.solana.wallet.owner.publicKey,
         },
       ],
     };
@@ -449,7 +458,7 @@ describe('Full Flow', () => {
   it('cancelOpenOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await cancelOpenOrders(solana, serum, request);
   });
@@ -457,7 +466,7 @@ describe('Full Flow', () => {
   it('getOpenOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOpenOrders(solana, serum, request);
   });
@@ -465,7 +474,7 @@ describe('Full Flow', () => {
   it('getOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOrders(solana, serum, request);
   });
@@ -492,7 +501,7 @@ describe('Full Flow', () => {
   it('getOpenOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOpenOrders(solana, serum, request);
   });
@@ -500,7 +509,7 @@ describe('Full Flow', () => {
   it('getOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOrders(solana, serum, request);
   });
@@ -508,7 +517,7 @@ describe('Full Flow', () => {
   it('cancelOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await cancelOrders(solana, serum, request);
   });
@@ -516,7 +525,7 @@ describe('Full Flow', () => {
   it('getOpenOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOpenOrders(solana, serum, request);
   });
@@ -524,7 +533,7 @@ describe('Full Flow', () => {
   it('getOrders (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await getOrders(solana, serum, request);
   });
@@ -533,7 +542,7 @@ describe('Full Flow', () => {
     request = {
       ...commonParameters,
       marketName: marketName,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await settleFunds(solana, serum, request);
   });
@@ -542,7 +551,7 @@ describe('Full Flow', () => {
     request = {
       ...commonParameters,
       marketNames: marketNames,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await settleFunds(solana, serum, request);
   });
@@ -550,7 +559,7 @@ describe('Full Flow', () => {
   it('settleFunds (all)', async () => {
     request = {
       ...commonParameters,
-      ownerAddress: config.solana.wallet.owner.address,
+      ownerAddress: config.solana.wallet.owner.publicKey,
     };
     response = await settleFunds(solana, serum, request);
   });
