@@ -3,14 +3,10 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from hummingbot.connector.constants import s_decimal_NaN
-from hummingbot.connector.exchange.binance import (
-    binance_constants as CONSTANTS,
-    binance_utils,
-    binance_web_utils as web_utils,
-)
-from hummingbot.connector.exchange.binance.binance_api_order_book_data_source import BinanceAPIOrderBookDataSource
-from hummingbot.connector.exchange.binance.binance_api_user_stream_data_source import BinanceAPIUserStreamDataSource
-from hummingbot.connector.exchange.binance.binance_auth import BinanceAuth
+from hummingbot.connector.exchange.clob import clob_constants as CONSTANTS, clob_utils, clob_web_utils as web_utils
+from hummingbot.connector.exchange.clob.clob_api_order_book_data_source import CLOBAPIOrderBookDataSource
+from hummingbot.connector.exchange.clob.clob_api_user_stream_data_source import CLOBAPIUserStreamDataSource
+from hummingbot.connector.exchange.clob.clob_auth import CLOBAuth
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import TradeFillOrderDetails
@@ -30,31 +26,32 @@ class GatewayCLOB(ExchangePyBase):
     web_utils = web_utils
 
     def __init__(self,
-                 binance_api_key: str,
-                 binance_api_secret: str,
+                 clob_api_key: str,
+                 clob_api_secret: str,
                  trading_pairs: Optional[List[str]] = None,
                  trading_required: bool = True,
                  domain: str = CONSTANTS.DEFAULT_DOMAIN,
                  ):
-        self.api_key = binance_api_key
-        self.secret_key = binance_api_secret
+        self.api_key = clob_api_key
+        self.secret_key = clob_api_secret
         self._domain = domain
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
         self._last_trades_poll_binance_timestamp = 1.0
         super().__init__()
 
+    # TODO Is it necessary to use all of the options available in gateway/src/connectors/serum/serum.types.ts?!!!
     @staticmethod
-    def binance_order_type(order_type: OrderType) -> str:
+    def clob_order_type(order_type: OrderType) -> str:
         return order_type.name.upper()
 
     @staticmethod
-    def to_hb_order_type(binance_type: str) -> OrderType:
-        return OrderType[binance_type]
+    def to_hb_order_type(clob_type: str) -> OrderType:
+        return OrderType[clob_type]
 
     @property
     def authenticator(self):
-        return BinanceAuth(
+        return CLOBAuth(
             api_key=self.api_key,
             secret_key=self.secret_key,
             time_provider=self._time_synchronizer)
@@ -62,9 +59,9 @@ class GatewayCLOB(ExchangePyBase):
     @property
     def name(self) -> str:
         if self._domain == "com":
-            return "binance"
+            return "clob"
         else:
-            return f"binance_{self._domain}"
+            return f"clob_{self._domain}"
 
     @property
     def rate_limits_rules(self):
@@ -101,7 +98,7 @@ class GatewayCLOB(ExchangePyBase):
             auth=self._auth)
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
-        return BinanceAPIOrderBookDataSource(
+        return CLOBAPIOrderBookDataSource(
             trading_pairs=self._trading_pairs,
             domain=self.domain,
             api_factory=self._web_assistants_factory,
@@ -110,7 +107,7 @@ class GatewayCLOB(ExchangePyBase):
         )
 
     def _create_user_stream_data_source(self) -> UserStreamTrackerDataSource:
-        return BinanceAPIUserStreamDataSource(
+        return CLOBAPIUserStreamDataSource(
             auth=self._auth,
             trading_pairs=self._trading_pairs,
             domain=self.domain,
@@ -140,7 +137,7 @@ class GatewayCLOB(ExchangePyBase):
         order_result = None
         amount_str = f"{amount:f}"
         price_str = f"{price:f}"
-        type_str = GatewayCLOB.binance_order_type(order_type)
+        type_str = GatewayCLOB.clob_order_type(order_type)
         side_str = CONSTANTS.SIDE_BUY if trade_type is TradeType.BUY else CONSTANTS.SIDE_SELL
         symbol = await self._orderbook_ds.exchange_symbol_associated_to_pair(
             trading_pair=trading_pair,
@@ -212,7 +209,7 @@ class GatewayCLOB(ExchangePyBase):
         """
         trading_pair_rules = exchange_info_dict.get("symbols", [])
         retval = []
-        for rule in filter(binance_utils.is_exchange_information_valid, trading_pair_rules):
+        for rule in filter(clob_utils.is_exchange_information_valid, trading_pair_rules):
             try:
                 trading_pair = await self._orderbook_ds.trading_pair_associated_to_exchange_symbol(
                     symbol=rule.get("symbol"),
