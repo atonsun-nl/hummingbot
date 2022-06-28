@@ -47,7 +47,7 @@ class HedgedMarketMakingUnitTest(unittest.TestCase):
 
     def setUp(self):
         self.clock: Clock = Clock(ClockMode.BACKTEST, 1.0, self.start_timestamp, self.end_timestamp)
-        self.min_profitbality = Decimal("0.005")
+        self.min_profitability = Decimal("0.005")
         self.maker_market: MockPaperExchange = MockPaperExchange()
         self.taker_market: MockPaperExchange = MockPaperExchange()
         self.maker_market.set_balanced_order_book(self.maker_trading_pairs[0], 1.0, 0.5, 1.5, 0.01, 10)
@@ -78,7 +78,7 @@ class HedgedMarketMakingUnitTest(unittest.TestCase):
         self.strategy.init_params(
             [self.market_pair],
             order_size_portfolio_ratio_limit=Decimal("0.3"),
-            min_profitability=Decimal(self.min_profitbality),
+            min_profitability=Decimal(self.min_profitability),
             logging_options=logging_options,
             slippage_buffer=Decimal("0"),
         )
@@ -86,7 +86,7 @@ class HedgedMarketMakingUnitTest(unittest.TestCase):
         self.strategy_with_top_depth_tolerance.init_params(
             [self.market_pair],
             order_size_portfolio_ratio_limit=Decimal("0.3"),
-            min_profitability=Decimal(self.min_profitbality),
+            min_profitability=Decimal(self.min_profitability),
             logging_options=logging_options,
             top_depth_tolerance=1,
             slippage_buffer=Decimal("0"),
@@ -527,9 +527,9 @@ class HedgedMarketMakingUnitTest(unittest.TestCase):
         await asyncio.sleep(0.5)
         bid_order: LimitOrder = self.strategy.active_maker_bids[0][1]
         ask_order: LimitOrder = self.strategy.active_maker_asks[0][1]
-        bid_maker_price = sell_taker_price * (1 - self.min_profitbality)
+        bid_maker_price = sell_taker_price * (1 - self.min_profitability)
         bid_maker_price = (floor(bid_maker_price / price_quantum)) * price_quantum
-        ask_maker_price = buy_taker_price * (1 + self.min_profitbality)
+        ask_maker_price = buy_taker_price * (1 + self.min_profitability)
         ask_maker_price = (ceil(ask_maker_price / price_quantum) * price_quantum)
         self.assertEqual(bid_maker_price, round(bid_order.price, 4))
         self.assertEqual(ask_maker_price, round(ask_order.price, 4))
