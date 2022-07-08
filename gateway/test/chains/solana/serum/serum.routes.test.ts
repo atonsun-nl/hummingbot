@@ -6,7 +6,6 @@ import { StatusCodes } from 'http-status-codes';
 import 'jest-extended';
 import request from 'supertest';
 import { Solana } from '../../../../src/chains/solana/solana';
-import { ClobRoutes } from '../../../../src/clob/clob.routes';
 import { Serum } from '../../../../src/connectors/serum/serum';
 import { getNotNullOrThrowError } from '../../../../src/connectors/serum/serum.helpers';
 import { SerumRoutes } from '../../../../src/connectors/serum/serum.routes';
@@ -43,7 +42,6 @@ beforeAll(async () => {
   app = express();
   app.use(express.json());
 
-  app.use('/clob', ClobRoutes.router);
   app.use('/serum', SerumRoutes.router);
 
   solana = await Solana.getInstance(config.serum.network);
@@ -81,11 +79,11 @@ const candidateOrders = getNewCandidateOrdersTemplates(10, 0);
 const orderPairs: CreateOrderData[] =
   getOrderPairsFromCandidateOrders(candidateOrders);
 
-describe(`/clob`, () => {
-  describe(`GET /clob`, () => {
+describe(`/serum`, () => {
+  describe(`GET /serum`, () => {
     it('Get the API status', async () => {
       await request(app)
-        .get(`/clob`)
+        .get(`/serum`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -107,11 +105,11 @@ describe(`/clob`, () => {
   });
 });
 
-describe(`/clob/markets`, () => {
-  describe(`GET /clob/markets`, () => {
+describe(`/serum/markets`, () => {
+  describe(`GET /serum/markets`, () => {
     it('Get a specific market by its name', async () => {
       await request(app)
-        .get(`/clob/markets`)
+        .get(`/serum/markets`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -146,7 +144,7 @@ describe(`/clob/markets`, () => {
 
     it('Get a map of markets by their names', async () => {
       await request(app)
-        .get(`/clob/markets`)
+        .get(`/serum/markets`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -192,7 +190,7 @@ describe(`/clob/markets`, () => {
 
     it('Get a map with all markets', async () => {
       await request(app)
-        .get(`/clob/markets`)
+        .get(`/serum/markets`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -239,7 +237,7 @@ describe(`/clob/markets`, () => {
       const marketName = '';
 
       await request(app)
-        .get(`/clob/markets`)
+        .get(`/serum/markets`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -263,7 +261,7 @@ describe(`/clob/markets`, () => {
       const marketName = 'ABC/XYZ';
 
       await request(app)
-        .get(`/clob/markets`)
+        .get(`/serum/markets`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -286,7 +284,7 @@ describe(`/clob/markets`, () => {
       const marketNames: string[] = [];
 
       await request(app)
-        .get(`/clob/markets`)
+        .get(`/serum/markets`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -309,7 +307,7 @@ describe(`/clob/markets`, () => {
       const marketNames = ['SOL/USDT', 'ABC/XYZ', 'SRM/SOL'];
 
       await request(app)
-        .get(`/clob/markets`)
+        .get(`/serum/markets`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -330,7 +328,7 @@ describe(`/clob/markets`, () => {
   });
 });
 
-describe(`/clob/orderBooks`, () => {
+describe(`/serum/orderBooks`, () => {
   beforeEach(async () => {
     await Promise.all(
       allowedMarkets.flatMap(async (marketName) => {
@@ -340,10 +338,10 @@ describe(`/clob/orderBooks`, () => {
     );
   });
 
-  describe(`GET /clob/orderBooks`, () => {
+  describe(`GET /serum/orderBooks`, () => {
     it('Get a specific order book by its market name', async () => {
       await request(app)
-        .get(`/clob/orderBooks`)
+        .get(`/serum/orderBooks`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -385,7 +383,7 @@ describe(`/clob/orderBooks`, () => {
 
     it('Get a map of order books by their market names', async () => {
       await request(app)
-        .get(`/clob/orderBooks`)
+        .get(`/serum/orderBooks`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -436,7 +434,7 @@ describe(`/clob/orderBooks`, () => {
 
     it('Get a map with all order books', async () => {
       await request(app)
-        .get(`/clob/orderBooks`)
+        .get(`/serum/orderBooks`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -488,7 +486,7 @@ describe(`/clob/orderBooks`, () => {
       const marketName = '';
 
       await request(app)
-        .get(`/clob/orderBooks`)
+        .get(`/serum/orderBooks`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -512,7 +510,7 @@ describe(`/clob/orderBooks`, () => {
       const marketName = 'ABC/XYZ';
 
       await request(app)
-        .get(`/clob/orderBooks`)
+        .get(`/serum/orderBooks`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -535,7 +533,7 @@ describe(`/clob/orderBooks`, () => {
       const marketNames: string[] = [];
 
       await request(app)
-        .get(`/clob/orderBooks`)
+        .get(`/serum/orderBooks`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -558,7 +556,7 @@ describe(`/clob/orderBooks`, () => {
       const marketNames = ['SOL/USDT', 'ABC/XYZ', 'SRM/SOL'];
 
       await request(app)
-        .get(`/clob/orderBooks`)
+        .get(`/serum/orderBooks`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -579,15 +577,15 @@ describe(`/clob/orderBooks`, () => {
   });
 });
 
-describe(`/clob/tickers`, () => {
+describe(`/serum/tickers`, () => {
   beforeEach(async () => {
     patches.get('serum/getTicker')();
   });
 
-  describe(`GET /clob/tickers`, () => {
+  describe(`GET /serum/tickers`, () => {
     it('Get a specific ticker by its market name', async () => {
       await request(app)
-        .get(`/clob/tickers`)
+        .get(`/serum/tickers`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -615,7 +613,7 @@ describe(`/clob/tickers`, () => {
 
     it('Get a map of tickers by their market names', async () => {
       await request(app)
-        .get(`/clob/tickers`)
+        .get(`/serum/tickers`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -652,7 +650,7 @@ describe(`/clob/tickers`, () => {
 
     it('Get a map with all tickers', async () => {
       await request(app)
-        .get(`/clob/tickers`)
+        .get(`/serum/tickers`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -690,7 +688,7 @@ describe(`/clob/tickers`, () => {
       const marketName = '';
 
       await request(app)
-        .get(`/clob/tickers`)
+        .get(`/serum/tickers`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -714,7 +712,7 @@ describe(`/clob/tickers`, () => {
       const marketName = 'ABC/XYZ';
 
       await request(app)
-        .get(`/clob/tickers`)
+        .get(`/serum/tickers`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -737,7 +735,7 @@ describe(`/clob/tickers`, () => {
       const marketNames: string[] = [];
 
       await request(app)
-        .get(`/clob/tickers`)
+        .get(`/serum/tickers`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -760,7 +758,7 @@ describe(`/clob/tickers`, () => {
       const marketNames = ['SOL/USDT', 'ABC/XYZ', 'SRM/SOL'];
 
       await request(app)
-        .get(`/clob/tickers`)
+        .get(`/serum/tickers`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -781,11 +779,11 @@ describe(`/clob/tickers`, () => {
   });
 });
 
-describe(`/clob/orders`, () => {
-  describe(`GET /clob/orders`, () => {
+describe(`/serum/orders`, () => {
+  describe(`GET /serum/orders`, () => {
     it('Fail when trying to get one or more orders without informing any parameters', async () => {
       await request(app)
-        .get(`/clob/orders`)
+        .get(`/serum/orders`)
         .send({
           chain: config.serum.chain,
           network: config.serum.network,
@@ -820,7 +818,7 @@ describe(`/clob/orders`, () => {
         const ownerAddress = target.response.ownerAddress;
 
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -850,7 +848,7 @@ describe(`/clob/orders`, () => {
         const ownerAddress = target.response.ownerAddress;
 
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -880,7 +878,7 @@ describe(`/clob/orders`, () => {
         const ownerAddress = target.response.ownerAddress;
 
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -910,7 +908,7 @@ describe(`/clob/orders`, () => {
         const ownerAddress = target.response.ownerAddress;
 
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -935,7 +933,7 @@ describe(`/clob/orders`, () => {
         const marketName = target.response.marketName;
 
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -962,7 +960,7 @@ describe(`/clob/orders`, () => {
         const ownerAddress = target.response.ownerAddress;
 
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -994,7 +992,7 @@ describe(`/clob/orders`, () => {
         const ownerAddress = target.response.ownerAddress;
 
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -1035,7 +1033,7 @@ describe(`/clob/orders`, () => {
 
       it('Get a map of orders by their ids and owner addresses', async () => {
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -1076,7 +1074,7 @@ describe(`/clob/orders`, () => {
 
       it('Get a map of orders by their ids, owner addresses and market names', async () => {
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -1116,7 +1114,7 @@ describe(`/clob/orders`, () => {
 
       it('Get a map of orders by their exchange ids and owner addresses', async () => {
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -1157,7 +1155,7 @@ describe(`/clob/orders`, () => {
 
       it('Get a map of orders by their exchange ids, owner addresses and market names', async () => {
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -1197,7 +1195,7 @@ describe(`/clob/orders`, () => {
 
       it('Fail when trying to get a map of orders without informing their owner addresses', async () => {
         await request(app)
-          .get(`/clob/orders`)
+          .get(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -1246,7 +1244,7 @@ describe(`/clob/orders`, () => {
         const candidateOrder = orderPairs[0].request;
 
         await request(app)
-          .post(`/clob/orders`)
+          .post(`/serum/orders`)
           .send({
             chain: config.serum.chain,
             network: config.serum.network,
@@ -1369,8 +1367,8 @@ describe(`/clob/orders`, () => {
   // });
 });
 
-// describe(`/clob/orders/open`, () => {
-//   describe(`GET /clob/orders/open`, () => {
+// describe(`/serum/orders/open`, () => {
+//   describe(`GET /serum/orders/open`, () => {
 //     describe('Single order', () => {
 //       it('Get a specific open order by its id and owner address', async () => {
 //         console.log('');
@@ -1449,8 +1447,8 @@ describe(`/clob/orders`, () => {
 //   });
 // });
 
-// describe(`/clob/orders/filled`, () => {
-//   describe(`GET /clob/orders/filled`, () => {
+// describe(`/serum/orders/filled`, () => {
+//   describe(`GET /serum/orders/filled`, () => {
 //     describe('Single order', () => {
 //       it('Get a specific filled order by its id and owner address', async () => {
 //         console.log('');
