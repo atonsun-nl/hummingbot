@@ -333,7 +333,7 @@ class InjectiveV2Exchange(ExchangePyBase):
     async def _execute_batch_inflight_order_create(self, inflight_orders_to_create: List[GatewayInFlightOrder]):
         try:
             place_order_results = await self._data_source.create_orders(
-                orders_to_create=inflight_orders_to_create
+                spot_orders=inflight_orders_to_create
             )
             for place_order_result, in_flight_order in (
                 zip(place_order_results, inflight_orders_to_create)
@@ -478,7 +478,7 @@ class InjectiveV2Exchange(ExchangePyBase):
 
     async def _execute_batch_order_cancel(self, orders_to_cancel: List[GatewayInFlightOrder]) -> List[CancellationResult]:
         try:
-            cancel_order_results = await self._data_source.cancel_orders(orders_to_cancel=orders_to_cancel)
+            cancel_order_results = await self._data_source.cancel_orders(spot_orders=orders_to_cancel)
             cancelation_results = []
             for cancel_order_result in cancel_order_results:
                 success = True
