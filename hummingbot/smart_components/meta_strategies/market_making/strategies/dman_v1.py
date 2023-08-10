@@ -13,26 +13,21 @@ from hummingbot.smart_components.meta_strategies.market_making.market_making_str
 )
 
 
-class DManConfig(MarketMakingStrategyConfigBase):
+class DManV1Config(MarketMakingStrategyConfigBase):
     strategy_name: str = "dman_v1"
-    bbands_length: int = 20
-    bbands_std: int = 2.0
-    macd_fast: int = 12
-    macd_slow: int = 26
-    macd_signal: int = 9
     natr_length: int = 14
 
 
-class DMan(MarketMakingStrategyBase):
+class DManV1(MarketMakingStrategyBase):
     """
-    Directional Market Making Strategy
+    Directional Market Making Strategy making use of NATR indicator to make spreads dynamic.
     """
 
-    def __init__(self, config: DManConfig, mode: MetaStrategyMode = MetaStrategyMode.LIVE):
+    def __init__(self, config: DManV1Config, mode: MetaStrategyMode = MetaStrategyMode.LIVE):
         super().__init__(config, mode)
         self.config = config
 
-    def refresh_order_condition(self, executor: PositionExecutor) -> bool:
+    def refresh_order_condition(self, executor: PositionExecutor, order_level: OrderLevel) -> bool:
         """
         Checks if the order needs to be refreshed.
         You can reimplement this method to add more conditions.
@@ -41,13 +36,13 @@ class DMan(MarketMakingStrategyBase):
             return False
         return True
 
-    def early_stop_condition(self, executor: PositionExecutor) -> bool:
+    def early_stop_condition(self, executor: PositionExecutor, order_level: OrderLevel) -> bool:
         """
         If an executor has an active position, should we close it based on a condition.
         """
         return False
 
-    def cooldown_condition(self, executor: PositionExecutor) -> bool:
+    def cooldown_condition(self, executor: PositionExecutor, order_level: OrderLevel) -> bool:
         """
         After finishing an order, the executor will be in cooldown for a certain amount of time.
         This prevents the executor from creating a new order immediately after finishing one and execute a lot
@@ -62,15 +57,10 @@ class DMan(MarketMakingStrategyBase):
         Gets the price and spread multiplier from the last candlestick.
         """
         candles_df = self.candles[0].candles_df
-        # macd = ta.macd(candles_df["close"], fast=self.config.macd_fast, slow=self.config.macd_slow, signal=self.config.macd_signal)
-        # bbands = ta.bbands(candles_df["close"], length=self.config.bbands_length, std=self.config.bbands_std)
-        # macd_standardized = (macd - macd.mean()) / macd.std()
-        #
-        # natr = ta.natr(candles_df["high"], candles_df["low"], candles_df["close"], length=self.config.natr_length)
+        natr = ta.natr(candles_df["high"], candles_df["low"], candles_df["close"], length=self.config.natr_length) / 100
 
-        # candles_df["spread_multiplier"] = natr.iloc[-1]
-        candles_df["spread_multiplier"] = 0.01
-        candles_df["price_multiplier"] = 0.002
+        candles_df["spread_multiplier"] = natr
+        candles_df["price_multiplier"] = 0.0
         return candles_df
 
     def get_position_config(self, order_level: OrderLevel) -> PositionConfig:
