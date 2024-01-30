@@ -6,7 +6,6 @@ from pydantic import Field
 
 from hummingbot.client.config.config_data_types import BaseClientModel, ClientFieldData
 from hummingbot.connector.connector_base import ConnectorBase
-from hummingbot.core.data_type.common import OrderType, PositionAction, PositionSide
 from hummingbot.data_feed.candles_feed.candles_factory import CandlesConfig
 from hummingbot.smart_components.controllers.dman_v5 import DManV5, DManV5Config
 from hummingbot.smart_components.executors.position_executor.data_types import TrailingStop
@@ -43,7 +42,7 @@ class DManV5ScriptConfig(BaseClientModel):
     spread_ratio_increase: float = Field(2.0, client_data=ClientFieldData(prompt_on_new=False, prompt=lambda mi: "Define the ratio to increase the spread for each subsequent level (e.g., 2.0):"))
 
     # Triple barrier configuration
-    global_stop_loss: Decimal = Field(0.5, client_data=ClientFieldData(prompt_on_new=True, prompt=lambda mi: "Set the stop loss percentage (e.g., 0.2 for 20%):"))
+    global_stop_loss: Decimal = Field(0.2, client_data=ClientFieldData(prompt_on_new=True, prompt=lambda mi: "Set the stop loss percentage (e.g., 0.2 for 20%):"))
     global_take_profit: Decimal = Field(0.1, client_data=ClientFieldData(prompt_on_new=False, prompt=lambda mi: "Enter the take profit percentage (e.g., 0.06 for 6%):"))
     time_limit: int = Field(60 * 60 * 24 * 3, client_data=ClientFieldData(prompt_on_new=False, prompt=lambda mi: "Set the time limit in seconds for the triple barrier (e.g., 43200 for 12 hours):"))
 
@@ -75,7 +74,7 @@ class DManV5MultiplePairs(ScriptStrategyBase):
                 candles_config=[
                     CandlesConfig(connector=self.config.candles_exchange, trading_pair=trading_pair,
                                   interval=self.config.candles_interval,
-                                  max_records=max_candles_records),  # we need more candles to calculate the bollinger bands
+                                  max_records=max_candles_records),
                 ],
                 max_dca_per_side=config.max_dca_per_side,
                 min_distance_between_dca=config.min_distance_between_dca,
@@ -111,26 +110,6 @@ class DManV5MultiplePairs(ScriptStrategyBase):
     def on_stop(self):
         for executor_handler in self.executor_handlers.values():
             executor_handler.stop()
-
-    def close_open_positions(self):
-        # we are going to close all the open positions when the bot stops
-        for connector_name, connector in self.connectors.items():
-            for trading_pair, position in connector.account_positions.items():
-                if trading_pair in connector.trading_pairs:
-                    if position.position_side == PositionSide.LONG:
-                        self.sell(connector_name=connector_name,
-                                  trading_pair=position.trading_pair,
-                                  amount=abs(position.amount),
-                                  order_type=OrderType.MARKET,
-                                  price=connector.get_mid_price(position.trading_pair),
-                                  position_action=PositionAction.CLOSE)
-                    elif position.position_side == PositionSide.SHORT:
-                        self.buy(connector_name=connector_name,
-                                 trading_pair=position.trading_pair,
-                                 amount=abs(position.amount),
-                                 order_type=OrderType.MARKET,
-                                 price=connector.get_mid_price(position.trading_pair),
-                                 position_action=PositionAction.CLOSE)
 
     def on_tick(self):
         """
