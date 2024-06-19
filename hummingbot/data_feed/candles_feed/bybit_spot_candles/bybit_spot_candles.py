@@ -68,7 +68,7 @@ class BybitSpotCandles(CandlesBase):
                                  limit: Optional[int] = CONSTANTS.MAX_RESULTS_PER_CANDLESTICK_REST_REQUEST) -> dict:
         """
         For API documentation, please refer to:
-        https://mexcdevelop.github.io/apidocs/spot_v3_en/#kline-candlestick-data
+        https://bybit-exchange.github.io/docs/v5/market/kline
 
         startTime and endTime must be used at the same time.
         """
