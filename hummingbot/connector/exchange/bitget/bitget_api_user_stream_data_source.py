@@ -14,6 +14,10 @@ if TYPE_CHECKING:
 
 
 class BitgetAPIUserStreamDataSource(UserStreamTrackerDataSource):
+    """
+    Data source for retrieving user stream data from the Bitget exchange via WebSocket APIs.
+    """
+
     _logger: Optional[HummingbotLogger] = None
 
     def __init__(
@@ -62,7 +66,9 @@ class BitgetAPIUserStreamDataSource(UserStreamTrackerDataSource):
             if event_message["event"] == "error":
                 message = event_message.get("msg", "Unknown error")
                 error_code = event_message.get("code", "Unknown code")
-                self.logger().error(f"Failed to subscribe to private channels: {message} ({error_code})")
+                self.logger().error(
+                    f"Failed to subscribe to private channels: {message} ({error_code})"
+                )
 
             if event_message["event"] == "subscribe":
                 channel: str = event_message["arg"]["channel"]
@@ -122,9 +128,9 @@ class BitgetAPIUserStreamDataSource(UserStreamTrackerDataSource):
         return websocket_assistant
 
     async def _send_ping(self, websocket_assistant: WSAssistant) -> None:
-        ping_request = WSPlainTextRequest(CONSTANTS.PUBLIC_WS_PING_REQUEST)
-
-        await websocket_assistant.send(ping_request)
+        await websocket_assistant.send(
+            WSPlainTextRequest(CONSTANTS.PUBLIC_WS_PING_REQUEST)
+        )
 
     async def send_interval_ping(self, websocket_assistant: WSAssistant) -> None:
         """
@@ -143,25 +149,25 @@ class BitgetAPIUserStreamDataSource(UserStreamTrackerDataSource):
             self.logger().exception("Error sending interval PING")
 
     async def listen_for_user_stream(self, output: asyncio.Queue) -> NoReturn:
-        """
-        Connects to the user private channel in the exchange using a websocket connection. With the established
-        connection listens to all balance events and order updates provided by the exchange, and stores them in the
-        output queue
-
-        :param output: the queue to use to store the received messages
-        """
         while True:
             try:
                 self._ws_assistant = await self._connected_websocket_assistant()
                 await self._subscribe_channels(websocket_assistant=self._ws_assistant)
                 self._ping_task = asyncio.create_task(self.send_interval_ping(self._ws_assistant))
-                await self._process_websocket_messages(websocket_assistant=self._ws_assistant, queue=output)
+                await self._process_websocket_messages(
+                    websocket_assistant=self._ws_assistant,
+                    queue=output
+                )
             except asyncio.CancelledError:
                 raise
             except ConnectionError as connection_exception:
-                self.logger().warning(f"The websocket connection was closed ({connection_exception})")
+                self.logger().warning(
+                    f"The websocket connection was closed ({connection_exception})"
+                )
             except Exception:
-                self.logger().exception("Unexpected error while listening to user stream. Retrying after 5 seconds...")
+                self.logger().exception(
+                    "Unexpected error while listening to user stream. Retrying after 5 seconds..."
+                )
                 await self._sleep(1.0)
             finally:
                 if self._ping_task is not None:
