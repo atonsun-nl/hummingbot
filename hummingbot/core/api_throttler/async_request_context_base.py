@@ -78,9 +78,12 @@ class AsyncRequestContextBase(ABC):
             # Each related limit is represented as it own individual TaskLog
 
             # Log the acquired rate limit into the tasks log
-            new_logs = [
+            # An unregistered limit_id yields no rate limit; within_capacity() already
+            # treats that as unlimited, so log only the related limits rather than
+            # dereferencing None here.
+            new_logs = ([
                 TaskLog(timestamp=now, rate_limit=self._rate_limit, weight=self._rate_limit.weight)
-            ] + [
+            ] if self._rate_limit is not None else []) + [
                 # Log its related limits into the tasks log as individual tasks
                 TaskLog(timestamp=now, rate_limit=limit, weight=weight)
                 for limit, weight in self._related_limits

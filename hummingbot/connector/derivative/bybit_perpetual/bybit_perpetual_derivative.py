@@ -603,23 +603,25 @@ class BybitPerpetualDerivative(PerpetualDerivativePyBase):
         ex_trading_pair = position_msg["symbol"]
         trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=ex_trading_pair)
         position_side = PositionSide.LONG if position_msg["side"] == "Buy" else PositionSide.SHORT
-        position_value = Decimal(str(position_msg["positionValue"]))
-        entry_price = Decimal(str(position_msg["entryPrice"]))
         amount = Decimal(str(position_msg["size"]))
-        leverage = Decimal(str(position_msg["leverage"]))
-        unrealized_pnl = position_value - (amount * entry_price * leverage)
         pos_key = self._perpetual_trading.position_key(trading_pair, position_side)
         if amount != s_decimal_0:
+            # Take the exchange-reported value, as _update_positions does. The former
+            # expression here (positionValue - size * entryPrice * leverage) reduced to
+            # notional * (1 - leverage), i.e. -4x notional at 5x leverage.
             position = Position(
                 trading_pair=trading_pair,
                 position_side=position_side,
-                unrealized_pnl=unrealized_pnl,
-                entry_price=entry_price,
+                unrealized_pnl=Decimal(str(position_msg["unrealisedPnl"])),
+                entry_price=Decimal(str(position_msg["entryPrice"])),
                 amount=amount * (Decimal("-1.0") if position_side == PositionSide.SHORT else Decimal("1.0")),
-                leverage=leverage,
+                leverage=Decimal(str(position_msg["leverage"])),
             )
             self._perpetual_trading.set_position(pos_key, position)
         else:
+            # Parse only what the close path needs: a flat position may carry empty
+            # or zeroed price fields, and a parse error here would strand the stale
+            # position in the cache forever.
             self._perpetual_trading.remove_position(pos_key)
 
         # Trigger balance update because Bybit doesn't have balance updates through the websocket

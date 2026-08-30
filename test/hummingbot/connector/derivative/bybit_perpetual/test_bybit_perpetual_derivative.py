@@ -1160,7 +1160,9 @@ class BybitPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.PerpetualDe
         }
 
     def position_event_for_full_fill_websocket_update(self, order: InFlightOrder, unrealized_pnl: float):
-        position_value = unrealized_pnl + order.amount * order.price * order.leverage
+        # Bybit reports positionValue as the plain notional and carries the PnL in
+        # unrealisedPnl; it does not fold leverage into positionValue.
+        position_value = order.amount * order.price
         return {
             "id": "1003076014fb7eedb-c7e6-45d6-a8c1-270f0169171a",
             "topic": "position",
@@ -1184,7 +1186,7 @@ class BybitPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.PerpetualDe
                     "takeProfit": "0",
                     "stopLoss": "0",
                     "trailingStop": "0",
-                    "unrealisedPnl": "0",
+                    "unrealisedPnl": str(unrealized_pnl),
                     "curRealisedPnl": "1.26",
                     "cumRealisedPnl": "-25.06579337",
                     "sessionAvgPrice": "0",
