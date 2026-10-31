@@ -3,7 +3,7 @@
 
 Resolved on PATH inside the activated `hummingbot` conda env (the install script symlinks this
 into the env's bin directory). Uses `env python` so it runs against whichever environment is
-active, with the repo on sys.path via `conda develop`.
+active, with the repo on sys.path via the env's `hummingbot.pth`.
 """
 import sys
 

@@ -34,7 +34,7 @@ fi
 #    line on EVERY non-zero exit — including the CLI's normal ones (exit 2 for "no command, here's
 #    help"; exit 4 for "need password") — making a healthy CLI look broken. We resolve the env prefix
 #    and set PATH/CONDA_PREFIX ourselves so the CLI and its subprocesses still run inside the env, and
-#    the CLI's real exit code passes straight through. Run the INSTALLED package (via conda develop) —
+#    the CLI's real exit code passes straight through. Run the INSTALLED package (via hummingbot.pth) —
 #    not the name `hbot` (would re-resolve to this wrapper and recurse).
 if [ "$prefer" != "docker" ] && command -v conda >/dev/null 2>&1; then
     prefix="$(conda env list | awk '$1=="hummingbot"{print $NF}')"

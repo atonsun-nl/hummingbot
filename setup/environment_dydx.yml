@@ -6,7 +6,6 @@ dependencies:
   ### Packages needed for the build/install process
   - autopep8
   - backports>=1.0
-  - conda-build>=3.26.0
   - coverage>=7.2.7
   - cython
   - flake8>=6.0.0
@@ -24,7 +23,6 @@ dependencies:
   - asyncssh>=2.13.2
   - aioprocessing>=2.0.1
   - aioresponses>=0.7.4
-  - aiounittest>=1.4.2
   - async-timeout>=4.0.2,<5
   - bidict>=0.22.1
   - bip-utils
@@ -34,23 +32,21 @@ dependencies:
   - eth-account >=0.13.0
   - gql-with-aiohttp>=3.4.1
   - msgpack-python
-  - numba>=0.60.0
   - numpy>=2.1.0
-  - objgraph
   - pandas>=2.2.3
   - pandas-ta>=0.4.26b
   - prompt_toolkit>=3.0.39
   - protobuf>=4.23.3
   - psutil>=5.9.5
   - ptpython>3.0.25
+  - pyarrow>=16
   - pydantic>=2
   - pyjwt>=2.3.0
   - pyperclip>=1.8.2
+  - pyyaml>=6.0
   - requests>=2.31.0
   - ruamel.yaml>=0.2.5
-  - rust
   - safe-pysha3
-  - scalecodec
   - scipy>=1.11.1
   - six>=1.16.0
   - sqlalchemy>=1.4.49
@@ -61,5 +57,3 @@ dependencies:
   - urllib3>=1.26.15,<2.0
   - web3
   - xrpl-py==4.4.0
-  - yaml>=0.2.5
-  - zlib>=1.2.13

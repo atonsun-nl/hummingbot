@@ -29,8 +29,10 @@ SHELL [ "/bin/bash", "-lc" ]
 RUN echo "conda activate hummingbot" >> ~/.bashrc
 
 COPY setup/pip_packages.txt /tmp/pip_packages.txt
-RUN python3 -m pip install --no-deps -r /tmp/pip_packages.txt && \
-    rm /tmp/pip_packages.txt
+RUN if grep -qE '^[^#[:space:]]' /tmp/pip_packages.txt; then \
+        python3 -m pip install --no-deps -r /tmp/pip_packages.txt; \
+    fi && \
+    rm -f /tmp/pip_packages.txt
 
 
 RUN python3 setup.py build_ext --inplace -j 8 && \

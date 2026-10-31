@@ -62,23 +62,27 @@ else
     ${CONDA_EXE} env create -f $ENV_FILE
 fi
 
-source "${CONDA_BIN}/activate" hummingbot
+# Drive the env by PATH/CONDA_PREFIX instead of `conda activate` (activate can
+# fail on some conda builds with an IndexError in the activator).
+CONDA_PREFIX="$(dirname "${CONDA_BIN}")/envs/hummingbot"
+export CONDA_PREFIX
+export PATH="${CONDA_PREFIX}/bin:${PATH}"
 
 # Additional dependencies for Mac OS
 if [ "$(uname)" == "Darwin" ]; then
     conda install -n hummingbot -y appnope
 fi
 
-# Add the project directory to module search paths.
-conda develop .
+# Put the repo on sys.path (replaces `conda develop`, which required conda-build).
+python -c "import pathlib, site; pathlib.Path(site.getsitepackages()[0], 'hummingbot.pth').write_text('$(pwd)\n')"
 
-# Expose the `hbot` CLI on PATH within the env. `conda develop` does not install console scripts,
-# so symlink the launcher into the env's bin directory.
+# Expose the `hbot` CLI on PATH within the env. Editable/path installs do not
+# install console scripts, so symlink the launcher into the env's bin directory.
 ln -sf "$(pwd)/bin/hbot" "${CONDA_PREFIX}/bin/hbot"
 
-# For some reason, this needs to be installed outside of the environment file,
-# or it'll give you the graphviz install error.
-python -m pip install --no-deps -r setup/pip_packages.txt 1> logs/pip_install.log 2>&1
+if grep -qE '^[^#[:space:]]' setup/pip_packages.txt 2>/dev/null; then
+    python -m pip install --no-deps -r setup/pip_packages.txt 1> logs/pip_install.log 2>&1
+fi
 
 pre-commit install
 

@@ -36,32 +36,36 @@ uninstall:
 	conda env remove -n hummingbot -y
 
 install:
-	@if ! command -v conda >/dev/null 2>&1; then \
+	@set -e; \
+	if ! command -v conda >/dev/null 2>&1; then \
 		echo "Error: Conda is not found in PATH. Please install Conda or add it to your PATH."; \
 		exit 1; \
-	fi
-	@mkdir -p logs
-	@echo "Using env file: $(ENV_FILE)"
-	@if conda env list | awk '{print $$1}' | grep -qx hummingbot; then \
+	fi; \
+	mkdir -p logs; \
+	echo "Using env file: $(ENV_FILE)"; \
+	if conda env list | awk '{print $$1}' | grep -qx hummingbot; then \
 		conda env update -n hummingbot -f "$(ENV_FILE)"; \
 	else \
 		conda env create -n hummingbot -f "$(ENV_FILE)"; \
-	fi
-	@if [ "$$(uname)" = "Darwin" ]; then \
+	fi; \
+	prefix=$$(conda env list | awk '$$1=="hummingbot"{print $$NF}'); \
+	if [ "$$(uname)" = "Darwin" ]; then \
 		conda install -n hummingbot -y appnope; \
-	fi
-	@conda run -n hummingbot conda develop .
-	@conda run -n hummingbot python -m pip install --no-deps -r setup/pip_packages.txt > logs/pip_install.log 2>&1
-	@conda run -n hummingbot pre-commit install
-	@if [ "$$(uname)" = "Linux" ] && command -v dpkg >/dev/null 2>&1; then \
+	fi; \
+	"$$prefix/bin/python" -c "import pathlib, site; pathlib.Path(site.getsitepackages()[0], 'hummingbot.pth').write_text('$(CURDIR)\n')"; \
+	if grep -qE '^[^#[:space:]]' setup/pip_packages.txt 2>/dev/null; then \
+		"$$prefix/bin/python" -m pip install --no-deps -r setup/pip_packages.txt > logs/pip_install.log 2>&1; \
+	fi; \
+	"$$prefix/bin/pre-commit" install; \
+	if [ "$$(uname)" = "Linux" ] && command -v dpkg >/dev/null 2>&1; then \
 		if ! dpkg -s build-essential >/dev/null 2>&1; then \
 			echo "build-essential not found, installing..."; \
 			sudo apt-get update && sudo apt-get upgrade -y && sudo apt-get install -y build-essential; \
 		fi; \
-	fi
-	@conda run -n hummingbot --no-capture-output python setup.py build_ext --inplace
-	@conda run -n hummingbot bash -c 'ln -sf "$(CURDIR)/bin/hbot" "$$CONDA_PREFIX/bin/hbot"'
-	@echo "Done. Run: conda activate hummingbot && hbot --help"
+	fi; \
+	"$$prefix/bin/python" setup.py build_ext --inplace; \
+	ln -sf "$(CURDIR)/bin/hbot" "$$prefix/bin/hbot"; \
+	echo "Done. Run: conda activate hummingbot && hbot --help"
 
 link-cli:
 	@src="$(CURDIR)/bin/hbot-host"; dir="$${HBOT_BIN:-}"; \

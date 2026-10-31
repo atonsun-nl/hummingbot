@@ -1,1 +1,2 @@
-eip712-structs
+# Extra pip packages that cannot live in environment.yml.
+# One requirement per line. Empty is fine.
