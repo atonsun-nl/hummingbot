@@ -1,0 +1,41 @@
+id: pmm_mister_guarded
+controller_name: pmm_mister_guarded
+controller_type: generic
+connector_name: binance_perpetual
+trading_pair: BTC-USDT
+total_amount_quote: 1000
+portfolio_allocation: 1.0
+inventory_mode: SIGNED_NET
+neutral_position_pct: 0.0
+max_inventory_shift: 0.15
+inventory_band_width: 0.20
+max_abs_position_pct: 0.35
+min_skew: 0.10
+trend_score: 0.0
+buy_spreads:
+  - 0.0002
+  - 0.0004
+  - 0.0007
+sell_spreads:
+  - 0.0002
+  - 0.0004
+  - 0.0007
+buy_amounts_pct:
+  - 0.50
+  - 0.30
+  - 0.20
+sell_amounts_pct:
+  - 0.50
+  - 0.30
+  - 0.20
+executor_refresh_time: 30
+buy_cooldown_time: 60
+sell_cooldown_time: 60
+buy_position_effectivization_time: 120
+sell_position_effectivization_time: 120
+max_active_executors_by_level: 3
+leverage: 1
+position_mode: ONEWAY
+position_profit_protection: true
+clamp_to_breakeven: true
+tick_mode: false

@@ -27,6 +27,14 @@ from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 from hummingbot.strategy_v2.runnable_base import RunnableBase
 
 
+class OrderSubmissionPending(Exception):
+    """A strategy reserved capacity but is waiting for its durable checkpoint."""
+
+    def __init__(self, ready: asyncio.Future):
+        super().__init__("Order reservation is awaiting durable storage")
+        self.ready = ready
+
+
 class ExecutorBase(RunnableBase):
     """
     Base class for all executors. Executors are responsible for executing orders based on the strategy.
@@ -206,6 +214,11 @@ class ExecutorBase(RunnableBase):
             try:
                 await self.control_task()
                 self.evaluate_max_retries()
+            except OrderSubmissionPending as pending:
+                try:
+                    await asyncio.shield(pending.ready)
+                except Exception:
+                    self.logger().error("Order reservation persistence failed", exc_info=True)
             except Exception as e:
                 self.logger().error(e, exc_info=True)
             finally:

@@ -1,0 +1,60 @@
+script_file_name: perp_mm_guarded_v2.py
+strategy_id: perp_mm_guarded
+strategy_initial_equity_quote: 10000
+execution_connector: binance_perpetual
+execution_trading_pair: BTC-USDT
+candles_connector: binance_perpetual
+candles_trading_pair: BTC-USDT
+candle_interval: 5m
+market_type: perpetual
+position_mode: ONEWAY
+leverage: 1
+enable_high_grid: false
+pmm_continuous_quoting: true
+medium_position_policy: HOLD
+basis_mode: SAME_MARKET
+controllers_config:
+  - pmm_mister_guarded.yml
+pmm_controller_id: pmm_mister_guarded
+grid_controller_id: perp_mm_grid
+state_path: data/perp_mm_guarded_state.json
+shadow_mode: true
+account_equity_source: BINANCE_MARGIN_BALANCE
+expected_open_fee_rate_override: 0.0002
+expected_close_fee_rate_override: 0.0005
+execution_edge_buffer: 0.0002
+min_exit_edge: 0.0001
+inventory_mode: SIGNED_NET
+neutral_position_pct: 0.0
+max_inventory_shift: 0.15
+inventory_band_width: 0.20
+max_pmm_allocation_pct: 0.10
+max_abs_position_pct: 0.35
+min_skew: 0.10
+buy_amounts_pct:
+  - 0.50
+  - 0.30
+  - 0.20
+sell_amounts_pct:
+  - 0.50
+  - 0.30
+  - 0.20
+buy_spread_multipliers:
+  - 1.0
+  - 2.0
+  - 3.5
+sell_spread_multipliers:
+  - 1.0
+  - 2.0
+  - 3.5
+executor_refresh_time: 30
+buy_cooldown_time: 60
+sell_cooldown_time: 60
+buy_position_effectivization_time: 120
+sell_position_effectivization_time: 120
+max_active_executors_by_level: 3
+position_profit_protection: true
+max_strategy_exposure_pct: 0.15
+strategy_drawdown_limit_pct: 0.05
+daily_strategy_loss_limit_pct: 0.02
+account_emergency_drawdown_pct: 0.10

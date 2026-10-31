@@ -58,7 +58,53 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
         self._domain = domain
         self._position_mode = None
         self._last_trade_history_timestamp = None
+        self._account_margin_balance = None
+        self._account_margin_ratio = None
+        self._account_risk_updated_at = 0.0
+        self._liquidation_updated_at = 0.0
+        self._liquidation_prices = {}
+        self._risk_telemetry_enabled = False
+        self.margin_call_active = False
         super().__init__(balance_asset_limit, rate_limits_share_pct)
+
+    def enable_account_risk_telemetry(self):
+        """Opt into fresh risk snapshots through the existing status polling loop."""
+        self._risk_telemetry_enabled = True
+        self._poll_notifier.set()
+
+    def _get_poll_interval(self, timestamp: float) -> float:
+        interval = super()._get_poll_interval(timestamp)
+        return min(interval, self.SHORT_POLL_INTERVAL) if self._risk_telemetry_enabled else interval
+
+    @property
+    def account_margin_balance(self) -> Optional[Decimal]:
+        return self._account_margin_balance
+
+    @property
+    def account_margin_ratio(self) -> Optional[Decimal]:
+        return self._account_margin_ratio
+
+    @property
+    def account_risk_snapshot_age(self) -> float:
+        timestamp = min(self._account_risk_updated_at, self._liquidation_updated_at)
+        return time.monotonic() - timestamp if timestamp > 0 else float("inf")
+
+    def get_position_liquidation_price(self, trading_pair: str) -> Optional[Decimal]:
+        return self._liquidation_prices.get(trading_pair)
+
+    def _update_account_risk_snapshot(self, account_info: Dict[str, Any]):
+        balance = account_info.get("totalMarginBalance")
+        maintenance = account_info.get("totalMaintMargin")
+        self._account_margin_balance = None
+        self._account_margin_ratio = None
+        self._account_risk_updated_at = 0.0
+        if balance is not None and maintenance is not None:
+            balance, maintenance = Decimal(str(balance)), Decimal(str(maintenance))
+            if balance.is_finite() and balance > 0 and maintenance.is_finite() and maintenance >= 0:
+                self._account_margin_balance = balance
+                self._account_margin_ratio = maintenance / balance
+                self._account_risk_updated_at = time.monotonic()
+                self.margin_call_active = self._account_margin_ratio >= Decimal("1")
 
     @property
     def name(self) -> str:
@@ -439,6 +485,10 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
                 self._order_tracker.process_order_update(order_update)
 
         elif event_type == "ACCOUNT_UPDATE":
+            # Wallet/uPnL updates cannot reconstruct maintenance margin or liquidation.
+            self._account_risk_updated_at = 0.0
+            if self._risk_telemetry_enabled:
+                self._poll_notifier.set()
             update_data = event_message.get("a", {})
             # update balances
             for asset in update_data.get("B", []):
@@ -475,6 +525,8 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
                 else:
                     await self._update_positions()
         elif event_type == "MARGIN_CALL":
+            self.margin_call_active = True
+            self._account_risk_updated_at = 0.0
             positions = event_message.get("p", [])
             total_maint_margin_required = Decimal(0)
             # total_pnl = 0
@@ -590,6 +642,7 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
 
         account_info = await self._api_get(path_url=CONSTANTS.ACCOUNT_INFO_URL,
                                            is_auth_required=True)
+        self._update_account_risk_snapshot(account_info)
         assets = account_info.get("assets")
         for asset in assets:
             asset_name = asset.get("asset")
@@ -607,6 +660,7 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
     async def _update_positions(self):
         positions = await self._api_get(path_url=CONSTANTS.POSITION_INFORMATION_URL,
                                         is_auth_required=True)
+        liquidation_prices = {}
         for position in positions:
             trading_pair = position.get("symbol")
             try:
@@ -618,6 +672,11 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
             unrealized_pnl = Decimal(position.get("unRealizedProfit"))
             entry_price = Decimal(position.get("entryPrice"))
             amount = Decimal(position.get("positionAmt"))
+            raw_liquidation = position.get("liquidationPrice")
+            if position_side == PositionSide.BOTH and raw_liquidation is not None and amount != 0:
+                liquidation = Decimal(str(raw_liquidation))
+                if liquidation.is_finite() and liquidation > 0:
+                    liquidation_prices[hb_trading_pair] = liquidation
             leverage = Decimal(position.get("leverage"))
             pos_key = self._perpetual_trading.position_key(hb_trading_pair, position_side)
             if amount != 0:
@@ -632,6 +691,9 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
                 self._perpetual_trading.set_position(pos_key, _position)
             else:
                 self._perpetual_trading.remove_position(pos_key)
+
+        self._liquidation_prices = liquidation_prices
+        self._liquidation_updated_at = time.monotonic()
 
     async def _update_order_fills_from_trades(self):
         last_tick = int(self._last_poll_timestamp / self.UPDATE_ORDER_STATUS_MIN_INTERVAL)
