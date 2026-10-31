@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from asyncio import Future
+from dataclasses import InitVar, dataclass
 from decimal import Decimal
 from enum import Enum
 from typing import Dict, List, NamedTuple, Optional
@@ -21,6 +22,7 @@ class MarketEvent(Enum):
     OrderExpired = 108
     OrderUpdate = 109
     TradeUpdate = 110
+    OrderTrackingState = 111
     OrderFailure = 198
     TransactionFailure = 199
     BuyOrderCreated = 200
@@ -137,12 +139,28 @@ class TokenApprovalCancelledEvent:
 
 
 @dataclass
+class OrderTrackingStateEvent:
+    timestamp: float
+    recording_future: InitVar[Optional[Future]] = None
+
+    def __post_init__(self, recording_future):
+        self.recording_future = recording_future
+
+
+@dataclass
 class FundingPaymentCompletedEvent:
     timestamp: float
     market: str
     trading_pair: str
     amount: Decimal
-    funding_rate: Decimal
+    funding_rate: Optional[Decimal]
+    payment_id: Optional[str] = None
+    recording_future: InitVar[Optional[Future]] = None
+
+    def __post_init__(self, recording_future):
+        # The native EventReporter serializes dataclass fields. An acknowledgement
+        # is transient process state and must not be deep-copied into that payload.
+        self.recording_future = recording_future
 
 
 class OrderBookTradeEvent(NamedTuple):

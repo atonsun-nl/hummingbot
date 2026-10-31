@@ -1,7 +1,22 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from hummingbot.model.db_migration.transformations import AddTradeFeeInQuote, ConvertPriceAndAmountColumnsToBigint
+from sqlalchemy import create_engine, event, inspect
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError, OperationalError
+
+from hummingbot.client.config.client_config_map import ClientConfigMap
+from hummingbot.client.config.config_helpers import ClientConfigAdapter
+from hummingbot.model.db_migration.transformations import (
+    AddFundingPaymentIdentity,
+    AddTradeFeeInQuote,
+    ConvertPriceAndAmountColumnsToBigint,
+    MakeFundingPaymentRateNullable,
+)
+from hummingbot.model.funding_payment import FundingPayment
+from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 
 
 class ConvertPriceAndAmountColumnsToBigintTests(TestCase):
@@ -41,3 +56,180 @@ class AddTradeFeeInQuoteTests(TestCase):
 
     def test_to_version(self):
         self.assertEqual(20230516, AddTradeFeeInQuote(self).to_version)
+
+
+class MakeFundingPaymentRateNullableTests(TestCase):
+    def test_identity_migration_preserves_nullable_legacy_rows_and_scopes_payment_ids(self):
+        with TemporaryDirectory() as task_temp:
+            db_path = str(Path(task_temp) / "payments.sqlite")
+            engine = create_engine(f"sqlite:///{db_path}")
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    'CREATE TABLE "FundingPayment" (timestamp BIGINT NOT NULL PRIMARY KEY, '
+                    'config_file_path TEXT NOT NULL, market TEXT NOT NULL, rate FLOAT, '
+                    'symbol TEXT NOT NULL, amount FLOAT NOT NULL)'
+                )
+                connection.exec_driver_sql(
+                    'INSERT INTO "FundingPayment" VALUES (1000, \'config\', \'bitfinex_perpetual\', '
+                    'NULL, \'BTC-USDT\', -2.5)'
+                )
+                connection.exec_driver_sql('CREATE TABLE "Metadata" (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)')
+                connection.exec_driver_sql('INSERT INTO "Metadata" VALUES (\'local_db_version\', \'20261025\')')
+            engine.dispose()
+            manager = SQLConnectionManager(
+                ClientConfigAdapter(ClientConfigMap()), SQLConnectionType.TRADE_FILLS, db_path=db_path
+            )
+            try:
+                self.assertEqual(["id"], inspect(manager.engine).get_pk_constraint("FundingPayment")["constrained_columns"])
+                with manager.get_new_session() as session, session.begin():
+                    legacy = session.query(FundingPayment).one()
+                    self.assertEqual(-2.5, legacy.amount)
+                    self.assertIsNone(legacy.rate)
+                    self.assertIsNone(legacy.payment_id)
+                    for config, market, symbol, payment_id in (
+                        ("config", "bitfinex_perpetual", "BTC-USDT", "1"),
+                        ("config", "bitfinex_perpetual", "BTC-USDT", "2"),
+                        ("config", "bitfinex_perpetual", "ETH-USDT", "1"),
+                        ("other_config", "bitfinex_perpetual", "BTC-USDT", "1"),
+                        ("config", "other_market", "BTC-USDT", "1"),
+                    ):
+                        session.add(FundingPayment(timestamp=1000, config_file_path=config, market=market,
+                                                   symbol=symbol, payment_id=payment_id, rate=None, amount=-1))
+                with self.assertRaises(IntegrityError):
+                    with manager.get_new_session() as session, session.begin():
+                        session.add(FundingPayment(timestamp=2000, config_file_path="config", market="bitfinex_perpetual",
+                                                   symbol="BTC-USDT", payment_id="1", rate=None, amount=-1))
+                AddFundingPaymentIdentity(self).apply(manager)
+                with manager.get_new_session() as session:
+                    self.assertEqual(6, session.query(FundingPayment).count())
+            finally:
+                manager.engine.dispose()
+
+    def test_failed_copy_aborts_startup_preserves_database_and_allows_retry(self):
+        with TemporaryDirectory() as task_temp:
+            db_path = str(Path(task_temp) / "payments.sqlite")
+            engine = create_engine(f"sqlite:///{db_path}")
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    'CREATE TABLE "FundingPayment" (timestamp BIGINT NOT NULL PRIMARY KEY, '
+                    'config_file_path TEXT NOT NULL, market TEXT NOT NULL, rate FLOAT NOT NULL, '
+                    'symbol TEXT NOT NULL, amount FLOAT NOT NULL)'
+                )
+                connection.exec_driver_sql(
+                    'INSERT INTO "FundingPayment" VALUES (1000, \'config\', \'bitfinex_perpetual\', '
+                    '0.0001, \'BTC-USDT\', -2.5)'
+                )
+                connection.exec_driver_sql('CREATE TABLE "Metadata" (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)')
+                connection.exec_driver_sql('INSERT INTO "Metadata" VALUES (\'local_db_version\', \'20230516\')')
+            engine.dispose()
+
+            def fail_copy(conn, cursor, statement, parameters, context, executemany):
+                if statement.startswith('INSERT INTO "FundingPayment_nullable_rate"'):
+                    raise OperationalError(statement, parameters, RuntimeError("injected copy failure"))
+
+            config = ClientConfigAdapter(ClientConfigMap())
+            with patch.object(SQLConnectionManager, "_scm_trade_fills_instance", None), patch(
+                "hummingbot.model.sql_connection_manager.data_path", return_value=task_temp
+            ):
+                event.listen(Engine, "before_cursor_execute", fail_copy)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "Database migration failed.*startup aborted"):
+                        SQLConnectionManager.get_trade_fills_instance(config, db_name="payments")
+                    self.assertIsNone(SQLConnectionManager._scm_trade_fills_instance)
+                finally:
+                    event.remove(Engine, "before_cursor_execute", fail_copy)
+
+                backups = list(Path(task_temp).glob("payments.sqlite.backup_*"))
+                self.assertTrue(backups)
+                for preserved_path in [Path(db_path), *backups]:
+                    preserved_engine = create_engine(f"sqlite:///{preserved_path}")
+                    try:
+                        rate_column = next(
+                            column for column in inspect(preserved_engine).get_columns("FundingPayment")
+                            if column["name"] == "rate"
+                        )
+                        self.assertFalse(rate_column["nullable"])
+                        with preserved_engine.connect() as connection:
+                            self.assertEqual(
+                                [(1000, 0.0001, -2.5)],
+                                connection.exec_driver_sql('SELECT timestamp, rate, amount FROM "FundingPayment"').all(),
+                            )
+                            self.assertEqual("20230516", connection.exec_driver_sql(
+                                'SELECT value FROM "Metadata" WHERE key = \'local_db_version\''
+                            ).scalar_one())
+                    finally:
+                        preserved_engine.dispose()
+
+                # Retrying after the fault is removed must publish a usable, migrated manager.
+                manager = SQLConnectionManager.get_trade_fills_instance(config, db_name="payments")
+                try:
+                    with manager.get_new_session() as session, session.begin():
+                        self.assertEqual(SQLConnectionManager.LOCAL_DB_VERSION_VALUE,
+                                         manager.get_local_db_version(session).value)
+                        self.assertEqual(1, session.query(FundingPayment).count())
+                        session.add(FundingPayment(
+                            timestamp=2000, config_file_path="config", market="bitfinex_perpetual",
+                            rate=None, symbol="BTC-USDT", amount=-3.0,
+                        ))
+                    with manager.get_new_session() as session:
+                        self.assertEqual(2, session.query(FundingPayment).count())
+                        self.assertIsNone(session.query(FundingPayment).filter_by(timestamp=2000).one().rate)
+                finally:
+                    manager.engine.dispose()
+
+    def test_existing_database_is_migrated_without_losing_payments_or_indexes(self):
+        with TemporaryDirectory() as task_temp:
+            db_path = str(Path(task_temp) / "payments.sqlite")
+            engine = create_engine(f"sqlite:///{db_path}")
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    'CREATE TABLE "FundingPayment" (timestamp BIGINT NOT NULL PRIMARY KEY, '
+                    'config_file_path TEXT NOT NULL, market TEXT NOT NULL, rate FLOAT NOT NULL, '
+                    'symbol TEXT NOT NULL, amount FLOAT NOT NULL)'
+                )
+                connection.exec_driver_sql(
+                    'CREATE INDEX fp_config_timestamp_index ON "FundingPayment" (config_file_path, timestamp)'
+                )
+                connection.exec_driver_sql(
+                    'CREATE INDEX fp_market_trading_pair_timestamp_index ON "FundingPayment" (market, symbol, timestamp)'
+                )
+                connection.exec_driver_sql(
+                    'INSERT INTO "FundingPayment" VALUES (1000, \'config\', \'bitfinex_perpetual\', '
+                    '0.0001, \'BTC-USDT\', -2.5)'
+                )
+                connection.exec_driver_sql('CREATE TABLE "Metadata" (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)')
+                connection.exec_driver_sql('INSERT INTO "Metadata" VALUES (\'local_db_version\', \'20230516\')')
+            engine.dispose()
+
+            manager = SQLConnectionManager(
+                ClientConfigAdapter(ClientConfigMap()), SQLConnectionType.TRADE_FILLS, db_path=db_path
+            )
+            try:
+                inspector = inspect(manager.engine)
+                rate_column = next(column for column in inspector.get_columns("FundingPayment") if column["name"] == "rate")
+                self.assertTrue(rate_column["nullable"])
+                self.assertEqual(
+                    {"fp_config_timestamp_index", "fp_market_trading_pair_timestamp_index"},
+                    {index["name"] for index in inspector.get_indexes("FundingPayment")},
+                )
+                with manager.get_new_session() as session, session.begin():
+                    previous = session.query(FundingPayment).one()
+                    self.assertEqual(-2.5, previous.amount)
+                    self.assertEqual(0.0001, previous.rate)
+                    self.assertEqual(SQLConnectionManager.LOCAL_DB_VERSION_VALUE, manager.get_local_db_version(session).value)
+                    session.add(FundingPayment(
+                        timestamp=2000, config_file_path="config", market="bitfinex_perpetual",
+                        rate=None, symbol="BTC-USDT", amount=-3.0,
+                    ))
+                with manager.get_new_session() as session:
+                    payments = session.query(FundingPayment).order_by(FundingPayment.timestamp).all()
+                    self.assertEqual(2, len(payments))
+                    self.assertIsNone(payments[1].rate)
+                    self.assertEqual(-3.0, payments[1].amount)
+                self.assertTrue(list(Path(task_temp).glob("payments.sqlite.backup_*")))
+                # Already migrated schemas must not be rebuilt again.
+                MakeFundingPaymentRateNullable(self).apply(manager)
+                with manager.get_new_session() as session:
+                    self.assertEqual(2, session.query(FundingPayment).count())
+            finally:
+                manager.engine.dispose()

@@ -1,7 +1,8 @@
-from sqlalchemy import Column, Integer, Text
+from sqlalchemy import Column, Integer, MetaData, Table, Text, select
 
 from hummingbot.model.db_migration.base_transformation import DatabaseTransformation
 from hummingbot.model.decimal_type_decorator import SqliteDecimal
+from hummingbot.model.funding_payment import FundingPayment
 from hummingbot.model.sql_connection_manager import SQLConnectionManager
 
 
@@ -149,3 +150,64 @@ class AddTradeFeeInQuote(DatabaseTransformation):
     @property
     def to_version(self):
         return 20230516
+
+
+class MakeFundingPaymentRateNullable(DatabaseTransformation):
+    def apply(self, db_handle: SQLConnectionManager) -> SQLConnectionManager:
+        with db_handle.engine.begin() as connection:
+            table = Table("FundingPayment", MetaData(), autoload_with=connection)
+            if table.c.rate.nullable:
+                return db_handle
+            if connection.dialect.name == "sqlite":
+                # SQLite requires rebuilding the table to relax a NOT NULL constraint.
+                replacement = table.to_metadata(MetaData(), name="FundingPayment_nullable_rate")
+                replacement.c.rate.nullable = True
+                replacement.indexes.clear()
+                replacement.create(connection)
+                connection.execute(replacement.insert().from_select(list(table.c.keys()), select(table)))
+                table.drop(connection)
+                connection.exec_driver_sql('ALTER TABLE "FundingPayment_nullable_rate" RENAME TO "FundingPayment"')
+                for index in table.indexes:
+                    index.create(connection)
+            elif connection.dialect.name in ("mysql", "mariadb"):
+                connection.exec_driver_sql("ALTER TABLE FundingPayment MODIFY COLUMN rate FLOAT NULL")
+            else:
+                connection.exec_driver_sql('ALTER TABLE "FundingPayment" ALTER COLUMN rate DROP NOT NULL')
+        return db_handle
+
+    @property
+    def name(self):
+        return "MakeFundingPaymentRateNullable"
+
+    @property
+    def to_version(self):
+        return 20261025
+
+
+class AddFundingPaymentIdentity(DatabaseTransformation):
+    def apply(self, db_handle: SQLConnectionManager) -> SQLConnectionManager:
+        with db_handle.engine.begin() as connection:
+            table = Table("FundingPayment", MetaData(), autoload_with=connection)
+            if "id" in table.c and "payment_id" in table.c:
+                return db_handle
+            replacement = FundingPayment.__table__.to_metadata(MetaData(), name="FundingPayment_identity")
+            replacement.indexes.clear()
+            replacement.create(connection)
+            columns = list(table.c.keys())
+            connection.execute(replacement.insert().from_select(columns, select(table)))
+            table.drop(connection)
+            quote = connection.dialect.identifier_preparer.quote
+            connection.exec_driver_sql(f"ALTER TABLE {quote(replacement.name)} RENAME TO {quote(table.name)}")
+            indexes = {index.name: index for index in table.indexes}
+            indexes.update({index.name: index for index in FundingPayment.__table__.indexes})
+            for index in indexes.values():
+                index.create(connection)
+        return db_handle
+
+    @property
+    def name(self):
+        return "AddFundingPaymentIdentity"
+
+    @property
+    def to_version(self):
+        return 2026102501

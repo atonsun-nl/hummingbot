@@ -27,7 +27,7 @@ class SQLConnectionManager(TransactionBase):
     _scm_trade_fills_instance: Optional["SQLConnectionManager"] = None
 
     LOCAL_DB_VERSION_KEY = "local_db_version"
-    LOCAL_DB_VERSION_VALUE = "20230516"
+    LOCAL_DB_VERSION_VALUE = "2026102501"
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -118,15 +118,21 @@ class SQLConnectionManager(TransactionBase):
                     version_info: LocalMetadata = LocalMetadata(key=self.LOCAL_DB_VERSION_KEY,
                                                                 value=self.LOCAL_DB_VERSION_VALUE)
                     session.add(version_info)
-                    session.commit()
-                else:
-                    # There's no past db version to upgrade from at this moment. So we'll just update the version value
-                    # if needed.
-                    if local_db_version.value < self.LOCAL_DB_VERSION_VALUE:
-                        was_migration_successful = Migrator().migrate_db_to_version(
-                            client_config_map, self, int(local_db_version.value), int(self.LOCAL_DB_VERSION_VALUE)
-                        )
-                        if was_migration_successful:
-                            # Cannot use variable local_db_version because reference is not valid
-                            # since Migrator changed it
-                            self.get_local_db_version(session=session).value = self.LOCAL_DB_VERSION_VALUE
+                    return
+                from_version = int(local_db_version.value)
+
+        # Migration replaces the SQLite file and engine. Close the old session first,
+        # and write the new version through a session bound to the migrated engine.
+        if from_version < int(self.LOCAL_DB_VERSION_VALUE):
+            was_migration_successful = Migrator().migrate_db_to_version(
+                client_config_map, self, from_version, int(self.LOCAL_DB_VERSION_VALUE)
+            )
+            if not was_migration_successful:
+                self._engine.dispose()
+                raise RuntimeError(
+                    f"Database migration failed for {self.db_path} "
+                    f"({from_version} -> {self.LOCAL_DB_VERSION_VALUE}); "
+                    "startup aborted to prevent use of an incompatible schema."
+                )
+            with self.get_new_session() as session, session.begin():
+                self.get_local_db_version(session=session).value = self.LOCAL_DB_VERSION_VALUE

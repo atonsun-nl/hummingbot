@@ -17,12 +17,14 @@ from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     BuyOrderCreatedEvent,
+    FundingPaymentCompletedEvent,
     MarketEvent,
     OrderFilledEvent,
     SellOrderCreatedEvent,
 )
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.executors import Executors
+from hummingbot.model.funding_payment import FundingPayment
 from hummingbot.model.market_data import MarketData
 from hummingbot.model.order import Order
 from hummingbot.model.position import Position
@@ -109,6 +111,53 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(self.config_file_path, recorder.config_file_path)
         self.assertEqual(self.strategy_name, recorder.strategy_name)
         self.assertIsInstance(recorder.logger(), HummingbotLogger)
+
+    def test_funding_payment_persists_unknown_rates_without_losing_amount(self):
+        recorder = MarketsRecorder(
+            sql=self.manager,
+            markets=[],
+            config_file_path=self.config_file_path,
+            strategy_name=self.strategy_name,
+            market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False),
+        )
+        for timestamp, rate in enumerate((None, Decimal("NaN"), Decimal("Infinity"), Decimal("0"), Decimal("0.0001")), start=1000):
+            with self.subTest(rate=rate):
+                event = FundingPaymentCompletedEvent(
+                    timestamp=timestamp,
+                    market="bitfinex_perpetual",
+                    trading_pair="BTC-USDT",
+                    amount=Decimal("-2.5"),
+                    funding_rate=rate,
+                )
+                recorder._did_complete_funding_payment(MarketEvent.FundingPaymentCompleted.value, self, event)
+                # A repeated event must not duplicate the persisted payment.
+                recorder._did_complete_funding_payment(MarketEvent.FundingPaymentCompleted.value, self, event)
+        with self.manager.get_new_session() as session:
+            payments = session.query(FundingPayment).order_by(FundingPayment.timestamp).all()
+            self.assertEqual(5, len(payments))
+            self.assertEqual([None, None, None, 0.0, 0.0001], [payment.rate for payment in payments])
+            self.assertEqual([-2.5] * 5, [payment.amount for payment in payments])
+
+    def test_funding_payment_deduplication_is_scoped_to_config_market_and_pair(self):
+        for config, market_name, symbol in (
+            ("config_a", "market_a", "BTC-USDT"),
+            ("config_a", "market_a", "ETH-USDT"),
+            ("config_a", "market_b", "BTC-USDT"),
+            ("config_b", "market_a", "BTC-USDT"),
+        ):
+            recorder = MarketsRecorder(
+                sql=self.manager, markets=[], config_file_path=config, strategy_name=self.strategy_name,
+                market_data_collection=MarketDataCollectionConfigMap(market_data_collection_enabled=False),
+            )
+            market = MagicMock(display_name=market_name)
+            for payment_id in (None, "venue-1", "venue-2", "venue-2"):
+                event = FundingPaymentCompletedEvent(
+                    timestamp=1000, market=market_name, trading_pair=symbol,
+                    amount=Decimal("-1"), funding_rate=None, payment_id=payment_id,
+                )
+                recorder._did_complete_funding_payment(MarketEvent.FundingPaymentCompleted.value, market, event)
+        with self.manager.get_new_session() as session:
+            self.assertEqual(8, session.query(FundingPayment).count())
 
     def test_get_trade_for_config(self):
         recorder = MarketsRecorder(

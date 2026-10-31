@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import List, Optional
 
 import pandas as pd
-from sqlalchemy import BigInteger, Column, Float, Index, Text
+from sqlalchemy import BigInteger, Column, Float, Index, Integer, Text, UniqueConstraint
 from sqlalchemy.orm import Session
 
 from . import HummingbotBase
@@ -14,15 +14,19 @@ class FundingPayment(HummingbotBase):
     __table_args__ = (Index("fp_config_timestamp_index",
                             "config_file_path", "timestamp"),
                       Index("fp_market_trading_pair_timestamp_index",
-                            "market", "symbol", "timestamp")
+                            "market", "symbol", "timestamp"),
+                      UniqueConstraint("config_file_path", "market", "symbol", "payment_id",
+                                       name="fp_payment_identity")
                       )
 
-    timestamp = Column(BigInteger, primary_key=True, nullable=False)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    timestamp = Column(BigInteger, nullable=False)
     config_file_path = Column(Text, nullable=False)
     market = Column(Text, nullable=False)
-    rate = Column(Float, nullable=False)
+    rate = Column(Float, nullable=True)
     symbol = Column(Text, nullable=False)
     amount = Column(Float, nullable=False)
+    payment_id = Column(Text, nullable=True)
 
     def __repr__(self) -> str:
         return f"FundingPayment(timestamp={self.timestamp}, config_file_path='{self.config_file_path}', " \

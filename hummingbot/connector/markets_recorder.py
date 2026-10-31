@@ -5,6 +5,7 @@ import os.path
 import threading
 import time
 from decimal import Decimal
+from math import isfinite
 from shutil import move
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -93,6 +94,7 @@ class MarketsRecorder:
 
             exchange_order_ids = self.get_orders_for_config_and_market(self._config_file_path, market, True, 2000)
             market.add_exchange_order_ids_from_market_recorder({o.exchange_order_id: o.id for o in exchange_order_ids})
+            self._restore_funding_payment_state(market)
 
         self._create_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_create_order)
         self._fill_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_fill_order)
@@ -101,6 +103,7 @@ class MarketsRecorder:
         self._complete_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_complete_order)
         self._expire_order_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_expire_order)
         self._funding_payment_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_complete_funding_payment)
+        self._tracking_state_forwarder = SourceInfoEventForwarder(self._did_update_tracking_state)
         self._update_range_position_forwarder: SourceInfoEventForwarder = SourceInfoEventForwarder(self._did_update_range_position)
 
         self._event_pairs: List[Tuple[MarketEvent, SourceInfoEventForwarder]] = [
@@ -113,6 +116,7 @@ class MarketsRecorder:
             (MarketEvent.SellOrderCompleted, self._complete_order_forwarder),
             (MarketEvent.OrderExpired, self._expire_order_forwarder),
             (MarketEvent.FundingPaymentCompleted, self._funding_payment_forwarder),
+            (MarketEvent.OrderTrackingState, self._tracking_state_forwarder),
             (MarketEvent.RangePositionLiquidityAdded, self._update_range_position_forwarder),
             (MarketEvent.RangePositionLiquidityRemoved, self._update_range_position_forwarder),
         ]
@@ -177,6 +181,17 @@ class MarketsRecorder:
         if self._market_data_collection_config.market_data_collection_enabled:
             self._start_market_data_recording()
 
+    def _restore_funding_payment_state(self, market: ConnectorBase):
+        restore = getattr(market, "add_funding_payments_from_market_recorder", None)
+        if restore is not None:
+            with self._sql_manager.get_new_session() as session:
+                payments = session.query(FundingPayment.symbol, FundingPayment.payment_id, FundingPayment.timestamp).filter(
+                    FundingPayment.config_file_path == self._config_file_path,
+                    FundingPayment.market == market.display_name,
+                    FundingPayment.payment_id.isnot(None),
+                ).all()
+                restore(payments)
+
     def add_market(self, market: ConnectorBase):
         """Add a new market/connector dynamically."""
         if market not in self._markets:
@@ -192,6 +207,7 @@ class MarketsRecorder:
             # Add exchange order IDs
             exchange_order_ids = self.get_orders_for_config_and_market(self._config_file_path, market, True, 2000)
             market.add_exchange_order_ids_from_market_recorder({o.exchange_order_id: o.id for o in exchange_order_ids})
+            self._restore_funding_payment_state(market)
 
             # Add event listeners
             for event_pair in self._event_pairs:
@@ -341,6 +357,23 @@ class MarketsRecorder:
                                         saved_state=market.tracking_states)
             session.add(market_states)
 
+    def _did_update_tracking_state(self, event_tag, market, evt):
+        if threading.current_thread() != threading.main_thread():
+            self._ev_loop.call_soon_threadsafe(self._did_update_tracking_state, event_tag, market, evt)
+            return
+        recorded = False
+        try:
+            with self._sql_manager.get_new_session() as session, session.begin():
+                self.save_market_states(self._config_file_path, market, session=session)
+            recorded = True
+        finally:
+            future = evt.recording_future
+            if future is not None:
+                def acknowledge():
+                    if not future.done():
+                        future.set_result(recorded)
+                future.get_loop().call_soon_threadsafe(acknowledge)
+
     def restore_market_states(self, config_file_path: str, market: ConnectorBase):
         with self._sql_manager.get_new_session() as session:
             market_states: Optional[MarketState] = self.get_market_states(config_file_path, market, session=session)
@@ -469,20 +502,59 @@ class MarketsRecorder:
             return
 
         timestamp: float = evt.timestamp
+        rate = evt.funding_rate
+        # A missing/non-finite rate must not discard a settled payment with a known amount.
+        rate = float(rate) if rate is not None and isfinite(rate) else None
 
-        with self._sql_manager.get_new_session() as session:
-            with session.begin():
-                # Try to find the funding payment has been recorded already.
-                payment_record: Optional[FundingPayment] = session.query(FundingPayment).filter(
-                    FundingPayment.timestamp == timestamp).one_or_none()
-                if payment_record is None:
-                    funding_payment_record: FundingPayment = FundingPayment(timestamp=timestamp,
-                                                                            config_file_path=self.config_file_path,
-                                                                            market=market.display_name,
-                                                                            rate=evt.funding_rate,
-                                                                            symbol=evt.trading_pair,
-                                                                            amount=float(evt.amount))
-                    session.add(funding_payment_record)
+        recorded = False
+        try:
+            with self._sql_manager.get_new_session() as session:
+                with session.begin():
+                    query = session.query(FundingPayment).filter(
+                        FundingPayment.config_file_path == self.config_file_path,
+                        FundingPayment.market == market.display_name,
+                        FundingPayment.symbol == evt.trading_pair,
+                    )
+                    if evt.payment_id is not None:
+                        payment_record = query.filter(FundingPayment.payment_id == evt.payment_id).one_or_none()
+                        if payment_record is None:
+                            # Adopt a matching legacy row rather than recording the same
+                            # payment twice when upgrading a database without venue IDs.
+                            payment_record = query.filter(
+                                FundingPayment.payment_id.is_(None),
+                                FundingPayment.timestamp == timestamp,
+                                FundingPayment.amount == float(evt.amount),
+                            ).one_or_none()
+                            if payment_record is not None:
+                                payment_record.payment_id = evt.payment_id
+                    else:
+                        payment_record = query.filter(
+                            FundingPayment.payment_id.is_(None), FundingPayment.timestamp == timestamp
+                        ).one_or_none()
+                    if payment_record is None:
+                        session.add(FundingPayment(
+                            timestamp=timestamp,
+                            config_file_path=self.config_file_path,
+                            market=market.display_name,
+                            rate=rate,
+                            symbol=evt.trading_pair,
+                            amount=float(evt.amount),
+                            payment_id=evt.payment_id,
+                        ))
+                    elif payment_record.amount != float(evt.amount) or payment_record.timestamp != timestamp:
+                        raise ValueError(f"Conflicting funding payment identity {evt.payment_id}")
+            recorded = True
+        finally:
+            if evt.recording_future is not None:
+                future = evt.recording_future
+
+                def acknowledge():
+                    if not future.done():
+                        future.set_result(recorded)
+
+                # Report completion only after the transaction has committed. PubSub
+                # catches listener exceptions, so returning from trigger_event is not an ACK.
+                future.get_loop().call_soon_threadsafe(acknowledge)
 
     @staticmethod
     def _csv_matches_header(file_path: str, header: tuple) -> bool:
@@ -539,6 +611,9 @@ class MarketsRecorder:
                                                             timestamp=timestamp,
                                                             status=event_type.name)
                     session.add(order_status)
+                # Cancellation/completion can precede Created. Keep the native
+                # failure path: persisting a pre-submit FAILED would restore it as lost.
+                if order_record is not None or event_type != MarketEvent.OrderFailure:
                     self.save_market_states(self._config_file_path, market, session=session)
 
     def _did_cancel_order(self,
