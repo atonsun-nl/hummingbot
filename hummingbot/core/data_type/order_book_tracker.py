@@ -106,6 +106,8 @@ class OrderBookPairMetrics:
     last_diff_timestamp: float = 0.0
     last_snapshot_timestamp: float = 0.0
     last_trade_timestamp: float = 0.0
+    last_applied_timestamp: float = 0.0
+    last_applied_message_timestamp: float = 0.0
     tracking_start_time: float = 0.0
 
     # Latency tracking
@@ -142,6 +144,8 @@ class OrderBookPairMetrics:
             "last_diff_timestamp": self.last_diff_timestamp,
             "last_snapshot_timestamp": self.last_snapshot_timestamp,
             "last_trade_timestamp": self.last_trade_timestamp,
+            "last_applied_timestamp": self.last_applied_timestamp,
+            "last_applied_message_timestamp": self.last_applied_message_timestamp,
             "tracking_start_time": self.tracking_start_time,
             "messages_per_minute": self.messages_per_minute(current_time),
             "diff_latency": self.diff_processing_latency.to_dict(),
@@ -651,6 +655,8 @@ class OrderBookTracker:
 
                 if message.type is OrderBookMessageType.DIFF:
                     order_book.apply_diffs(message.bids, message.asks, message.update_id)
+                    self._metrics.get_or_create_pair_metrics(trading_pair).last_applied_timestamp = time.perf_counter()
+                    self._metrics.get_or_create_pair_metrics(trading_pair).last_applied_message_timestamp = message.timestamp
                     past_diffs_window.append(message)
                     diff_messages_accepted += 1
 
@@ -663,6 +669,8 @@ class OrderBookTracker:
                 elif message.type is OrderBookMessageType.SNAPSHOT:
                     past_diffs: List[OrderBookMessage] = list(past_diffs_window)
                     order_book.restore_from_snapshot_and_diffs(message, past_diffs)
+                    self._metrics.get_or_create_pair_metrics(trading_pair).last_applied_timestamp = time.perf_counter()
+                    self._metrics.get_or_create_pair_metrics(trading_pair).last_applied_message_timestamp = message.timestamp
             except asyncio.CancelledError:
                 raise
             except Exception:

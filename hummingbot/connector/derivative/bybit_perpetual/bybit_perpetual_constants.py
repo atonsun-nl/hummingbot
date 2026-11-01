@@ -55,6 +55,10 @@ POSITION_MODE_MAP = {
 # REST API Public Endpoints
 LINEAR_MARKET = "linear"
 NON_LINEAR_MARKET = "non_linear"
+ACCOUNT_FEE_RATE_PATH_URL = {
+    LINEAR_MARKET: "v5/account/fee-rate",
+    NON_LINEAR_MARKET: "v5/account/fee-rate",
+}
 
 # Covers: Spot / USDT perpetual / USDC contract / Inverse contract / Option
 LATEST_SYMBOL_INFORMATION_ENDPOINT = {

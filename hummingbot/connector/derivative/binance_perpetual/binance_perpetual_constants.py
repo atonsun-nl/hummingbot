@@ -35,6 +35,7 @@ SERVER_TIME_PATH_URL = "v1/time"
 
 # Private API v1 Endpoints
 ORDER_URL = "v1/order"
+USER_COMMISSION_RATE_URL = "v1/commissionRate"
 CANCEL_ALL_OPEN_ORDERS_URL = "v1/allOpenOrders"
 ACCOUNT_TRADE_LIST_URL = "v1/userTrades"
 SET_LEVERAGE_URL = "v1/leverage"
@@ -90,6 +91,8 @@ ONE_DAY = 86400
 MAX_REQUEST = 2400
 
 RATE_LIMITS = [
+    RateLimit(limit_id=USER_COMMISSION_RATE_URL, limit=600, time_interval=60,
+              linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, weight=20)]),
     # Pool Limits
     RateLimit(limit_id=REQUEST_WEIGHT, limit=2400, time_interval=ONE_MINUTE),
     RateLimit(limit_id=ORDERS_1MIN, limit=1200, time_interval=ONE_MINUTE),

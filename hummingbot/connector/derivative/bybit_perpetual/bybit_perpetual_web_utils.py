@@ -171,6 +171,8 @@ def _build_private_general_rate_limits() -> List[RateLimit]:
 
 def _build_global_rate_limits() -> List[RateLimit]:
     rate_limits = [
+        RateLimit(limit_id=CONSTANTS.ACCOUNT_FEE_RATE_PATH_URL[CONSTANTS.LINEAR_MARKET], limit=10, time_interval=1,
+                  linked_limits=[LinkedLimitWeightPair(CONSTANTS.GET_LIMIT_ID)]),
         RateLimit(limit_id=CONSTANTS.GET_LIMIT_ID, limit=CONSTANTS.GET_RATE, time_interval=1),
         RateLimit(limit_id=CONSTANTS.POST_LIMIT_ID, limit=CONSTANTS.POST_RATE, time_interval=1),
     ]

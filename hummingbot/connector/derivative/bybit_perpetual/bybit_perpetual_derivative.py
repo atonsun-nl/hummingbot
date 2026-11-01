@@ -1,4 +1,5 @@
 import asyncio
+import time
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -23,7 +24,7 @@ from hummingbot.core.clock import Clock
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
-from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
 from hummingbot.core.utils.async_utils import safe_ensure_future, safe_gather
 from hummingbot.core.utils.estimate_fee import build_trade_fee
@@ -280,7 +281,12 @@ class BybitPerpetualDerivative(PerpetualDerivativePyBase):
                  price: Decimal = s_decimal_NaN,
                  is_maker: Optional[bool] = None,
                  position_action: PositionAction = None) -> TradeFeeBase:
-        is_maker = is_maker or False
+        is_maker = order_type == OrderType.LIMIT_MAKER if is_maker is None else is_maker
+        cached = self.account_fee_rates(f"{base_currency}-{quote_currency}")
+        if cached is not None:
+            maker_rate, taker_rate, _ = cached
+            return AddedToCostTradeFee(percent=maker_rate if is_maker else taker_rate,
+                                       percent_token=quote_currency)
         fee = build_trade_fee(
             self.name,
             is_maker,
@@ -293,8 +299,60 @@ class BybitPerpetualDerivative(PerpetualDerivativePyBase):
         )
         return fee
 
+    def account_fee_rates(self, trading_pair: str):
+        """Authenticated per-symbol maker/taker rates and monotonic age in seconds.
+
+        Register demand only. Network I/O remains in the connector polling task.
+        """
+        if not hasattr(self, "_account_fee_requests"):
+            self._account_fee_requests = set()
+            self._account_fee_attempts = {}
+            self._account_fee_cache = {}
+        self._account_fee_requests.add(trading_pair)
+        cached = self._account_fee_cache.get(trading_pair)
+        if cached is None:
+            return None
+        maker, taker, updated = cached
+        return maker, taker, max(0.0, time.monotonic() - updated)
+
+    async def _trading_fees_polling_loop(self):
+        # Short wakeups serve newly promoted pairs without refreshing every symbol.
+        while True:
+            try:
+                await self._update_trading_fees()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger().exception("Account fee refresh failed; cached timestamps retained")
+            await self._sleep(5.0)
+
     async def _update_trading_fees(self):
-        pass
+        pairs = set(self.trading_pairs or []) | getattr(self, "_account_fee_requests", set())
+        for pair in sorted(pairs):
+            cached = self.account_fee_rates(pair)
+            now = time.monotonic()
+            if cached is not None and cached[2] < 300:
+                continue
+            if now - self._account_fee_attempts.get(pair, -float("inf")) < 60:
+                continue
+            self._account_fee_attempts[pair] = now
+            try:
+                symbol = await self.exchange_symbol_associated_to_pair(pair)
+                response = await self._api_get(
+                    path_url=CONSTANTS.ACCOUNT_FEE_RATE_PATH_URL,
+                    params={"category": "linear" if bybit_utils.is_linear_perpetual(pair) else "inverse",
+                            "symbol": symbol}, is_auth_required=True)
+                self._validate_exchange_response(response)
+                row = next(item for item in response["result"]["list"] if item["symbol"] == symbol)
+                maker, taker = Decimal(row["makerFeeRate"]), Decimal(row["takerFeeRate"])
+                if not maker.is_finite() or not taker.is_finite() or abs(maker) >= 1 or abs(taker) >= 1:
+                    raise ValueError("Invalid account fee rate")
+                self._account_fee_cache[pair] = (maker, taker, time.monotonic())
+                self.logger().info(f"[ACCOUNT-FEES] {pair} maker={maker} taker={taker}")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger().exception(f"Account fee refresh failed for {pair}; retry in 60 seconds")
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
         return web_utils.build_api_factory(

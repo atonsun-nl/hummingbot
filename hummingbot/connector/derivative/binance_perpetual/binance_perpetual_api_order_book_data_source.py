@@ -81,7 +81,7 @@ class BinancePerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
 
     async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:
         snapshot_response: Dict[str, Any] = await self._request_order_book_snapshot(trading_pair)
-        snapshot_timestamp: float = time.time()
+        snapshot_timestamp: float = float(snapshot_response.get("E", 0)) * 1e-3
         snapshot_response.update({"trading_pair": trading_pair})
         snapshot_msg: OrderBookMessage = OrderBookMessage(OrderBookMessageType.SNAPSHOT, {
             "trading_pair": snapshot_response["trading_pair"],
@@ -212,7 +212,7 @@ class BinancePerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                     await market_ws.disconnect()
 
     async def _parse_order_book_diff_message(self, raw_message: Dict[str, Any], message_queue: asyncio.Queue):
-        timestamp: float = time.time()
+        timestamp: float = float(raw_message["data"].get("E", 0)) * 1e-3
         trading_pair = await self._connector.trading_pair_associated_to_exchange_symbol(
             raw_message["data"]["s"])
         raw_message["data"]["s"] = trading_pair
