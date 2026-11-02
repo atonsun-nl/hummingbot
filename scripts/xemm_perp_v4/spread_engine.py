@@ -99,6 +99,40 @@ class SpreadEngine:
         return all(self.book_age(cn, pair) <= self.config.max_book_age_sec
                    for cn in (self.config.maker_connector, self.config.taker_connector))
 
+    def book_diagnostics(self, pair: str) -> str:
+        """Explain freshness failures without fetching data or relaxing the entry gate."""
+        local_now, source_now = time.perf_counter(), time.time()
+        limit = self.config.max_book_age_sec
+        details = [f"limit={limit:.3f}s now_epoch={source_now:.3f}"]
+        for cn in (self.config.maker_connector, self.config.taker_connector):
+            connector = self.mdp.connectors.get(cn)
+            tracker = getattr(connector, "order_book_tracker", None)
+            metrics = getattr(getattr(tracker, "metrics", None), "per_pair_metrics", {}).get(pair)
+            stamp = getattr(metrics, "last_applied_timestamp", 0)
+            message_stamp = getattr(metrics, "last_applied_message_timestamp", 0)
+            reasons = []
+            if connector is None:
+                reasons.append("NO_CONNECTOR")
+            elif tracker is None:
+                reasons.append("NO_TRACKER")
+            elif metrics is None:
+                reasons.append("NO_PAIR_METRICS")
+            if not 0 < stamp <= local_now:
+                reasons.append("INVALID_LOCAL_TIMESTAMP" if stamp else "NO_APPLIED_UPDATE")
+            elif local_now - stamp > limit:
+                reasons.append("LOCAL_AGE_EXCEEDED")
+            if not 0 < message_stamp <= source_now + limit:
+                reasons.append("INVALID_EXCHANGE_TIMESTAMP" if message_stamp else "NO_EXCHANGE_TIMESTAMP")
+            elif source_now - message_stamp > limit:
+                reasons.append("EXCHANGE_AGE_EXCEEDED")
+            local_age = f"{local_now - stamp:.3f}s" if stamp > 0 else "unavailable"
+            source_age = f"{source_now - message_stamp:.3f}s" if message_stamp > 0 else "unavailable"
+            details.append(
+                f"{cn}[reason={'+'.join(reasons) or 'FRESH'} applied_age={local_age} "
+                f"exchange_age={source_age} applied_perf={stamp:.3f} exchange_epoch={message_stamp:.3f}]"
+            )
+        return " ".join(details)
+
     def min_eligible_raw_spread(self, trading_pair: Optional[str] = None) -> Decimal:
         if trading_pair is None:
             return self.spread_floor() + self.cost_pct()
@@ -338,8 +372,10 @@ class SpreadEngine:
             self.logger.info(
                 f"Scan: WS={len(ws_ranked)} REST={len(rest_ranked)} "
                 f"total={len(results)} pairs, {len(eligible)} eligible "
+                f"(preliminary spread filter); WS_fresh={sum(self.books_fresh(p) for p, _ in ws_ranked)} "
                 "Costs: per-symbol account rates, full-cycle fees and reserves. Top: "
-                + ", ".join(f"{p}={s * 100:.3f}%" for p, s, _, _, _ in results[:3])
+                + ", ".join(f"{p} raw={s * 100:.3f}% min={self.min_eligible_raw_spread(p) * 100:.3f}% "
+                            f"tier={tier}" for p, s, _, _, tier in results[:3])
             )
 
     # ----------------------------------------------------------- routing

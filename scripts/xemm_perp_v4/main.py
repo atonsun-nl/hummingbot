@@ -758,7 +758,14 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         key = (pair, reason)
         if now - self._entry_block_log.get(key, -float("inf")) >= 60:
             self._entry_block_log[key] = now
-            self.logger().info(f"[ENTRY-BLOCK] {pair} {reason}")
+            details = ""
+            if reason == "STALE_BOOK":
+                details = " " + self._spread_engine.book_diagnostics(pair)
+            elif reason == "LEVERAGE_PENDING":
+                details = f" expected={self.config.leverage}x actual=" + ",".join(
+                    f"{cn}:{self.connectors[cn].get_leverage(pair)}x"
+                    for cn in (self.config.maker_connector, self.config.taker_connector))
+            self.logger().info(f"[ENTRY-BLOCK] {pair} {reason}{details}")
 
     def _entry_cycle_projection(self, pair, layout, amount, target_profit):
         """Full-cycle forecast assuming zero exit basis; convergence is not assured."""

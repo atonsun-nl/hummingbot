@@ -34,6 +34,7 @@ class RiskManager:
 
         self.perp_setup_validated: bool = False
         self.perp_setup_failed: bool = False
+        self._leverage_deferred_logged: bool = False
         self.expected_position_modes: Dict[str, PositionMode] = {}
         self._confirmed_modes: Set[str] = set()
         self._mode_listeners = []
@@ -188,10 +189,12 @@ class RiskManager:
                 "(margin mode / position mode / leverage) and restart the strategy."
             )
         elif leverage_skipped:
-            self.logger.info(
-                "[PERP SETUP] Position mode & margin OK. Leverage validation "
-                "deferred (lazy_setup=True, no pairs activated yet)."
-            )
+            if not self._leverage_deferred_logged:
+                self.logger.info(
+                    "[PERP SETUP] Position mode & margin OK. Leverage validation "
+                    "deferred (lazy_setup=True, no pairs activated yet)."
+                )
+                self._leverage_deferred_logged = True
         else:
             self.perp_setup_validated = True
             self.logger.info(
@@ -203,6 +206,7 @@ class RiskManager:
 
     def apply_position_mode(self) -> None:
         self._confirmed_modes.clear()
+        self._leverage_deferred_logged = False
         for connector_name in (self.config.maker_connector, self.config.taker_connector):
             connector = self.connectors.get(connector_name)
             if connector is None:
