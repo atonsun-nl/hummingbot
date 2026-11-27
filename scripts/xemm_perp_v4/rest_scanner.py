@@ -11,6 +11,8 @@ import time
 from decimal import Decimal
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .discovery import _aiohttp_get_json, parse_gate_perp_tickers
+
 try:
     import aiohttp
     AIOHTTP_AVAILABLE = True
@@ -112,9 +114,24 @@ class RestScanner:
             return await self._fetch_bitget_perp_tickers(connector_name, rest_universe)
         elif "bybit" in cn_lower and "perpetual" in cn_lower:
             return await self._fetch_bybit_perp_tickers(connector_name, rest_universe)
+        elif cn_lower == "gate_io_perpetual":
+            return await self._fetch_gate_perp_tickers(connector_name, rest_universe)
         else:
             self.logger.debug(f"[REST SCAN] No REST parser for {connector_name}, skipping")
             return {}
+
+    async def _fetch_gate_perp_tickers(
+        self, connector_name: str, rest_universe: List[str]
+    ) -> Dict[str, Tuple[Decimal, Decimal]]:
+        data = await _aiohttp_get_json(self.rest_session, "https://api.gateio.ws/api/v4/futures/usdt/tickers")
+        rows = parse_gate_perp_tickers(data)
+        result = {}
+        for pair in rest_universe:
+            symbol = await self.resolve_exchange_symbol(connector_name, pair)
+            if symbol in rows:
+                self.symbol_map[(connector_name, pair)] = symbol
+                result[symbol] = rows[symbol][:2]
+        return result
 
     async def _fetch_binance_perp_tickers(
         self, connector_name: str, rest_universe: List[str]

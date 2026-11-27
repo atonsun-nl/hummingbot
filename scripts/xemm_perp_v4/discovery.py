@@ -7,6 +7,7 @@ Async fetch via aiohttp, sync wrapper for init_markets.
 import asyncio
 import logging
 import threading
+from decimal import Decimal
 from typing import Dict, List, Optional, Set, Tuple
 
 try:
@@ -108,6 +109,55 @@ async def _async_fetch_bybit_perp_pairs(session: aiohttp.ClientSession) -> Set[s
     return pairs
 
 
+async def _async_fetch_gate_perp_pairs(session: aiohttp.ClientSession) -> Set[str]:
+    data = await _aiohttp_get_json(session, "https://api.gateio.ws/api/v4/futures/usdt/contracts")
+    if not isinstance(data, list):
+        return set()
+    pairs = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("name", "")
+        if (not isinstance(symbol, str) or symbol.count("_") != 1 or not symbol.endswith("_USDT")
+                or item.get("in_delisting", False) or item.get("status", "trading") != "trading"
+                or item.get("type", "direct") != "direct"):
+            continue
+        base = symbol[:-5]
+        if base and base.isascii():
+            pairs.add(f"{base}-USDT")
+    return pairs
+
+
+def parse_gate_perp_tickers(data) -> Dict[str, Tuple[Decimal, Decimal, Decimal]]:
+    """Gate exchange symbols -> bid, ask and 24h quote volume in USDT."""
+    result = {}
+    if not isinstance(data, list):
+        return result
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("contract", "")
+        if (not isinstance(symbol, str) or symbol.count("_") != 1
+                or not symbol.endswith("_USDT") or not symbol[:-5] or not symbol.isascii()):
+            continue
+        try:
+            bid = Decimal(str(item.get("highest_bid", 0) or 0))
+            ask = Decimal(str(item.get("lowest_ask", 0) or 0))
+            volume = Decimal(str(item.get("volume_24h_quote", item.get("volume_24h_usd", 0)) or 0))
+            if (bid.is_finite() and ask.is_finite() and volume.is_finite()
+                    and 0 < bid <= ask and volume >= 0):
+                result[symbol] = (bid, ask, volume)
+        except (ValueError, TypeError, ArithmeticError):
+            continue
+    return result
+
+
+async def _async_fetch_gate_tickers(session: aiohttp.ClientSession) -> Dict[str, Tuple[float, float, float]]:
+    data = await _aiohttp_get_json(session, "https://api.gateio.ws/api/v4/futures/usdt/tickers")
+    return {symbol.replace("_", "-"): tuple(float(value) for value in row)
+            for symbol, row in parse_gate_perp_tickers(data).items()}
+
+
 async def _async_fetch_exchange_pairs(connector_name: str, session: aiohttp.ClientSession) -> Set[str]:
     cn = connector_name.lower()
     if "binance" in cn and "perpetual" in cn:
@@ -118,6 +168,8 @@ async def _async_fetch_exchange_pairs(connector_name: str, session: aiohttp.Clie
         return await _async_fetch_bitget_perp_pairs(session)
     if "bybit" in cn and "perpetual" in cn:
         return await _async_fetch_bybit_perp_pairs(session)
+    if cn == "gate_io_perpetual":
+        return await _async_fetch_gate_perp_pairs(session)
     _log.warning(f"[DISCOVERY] No parser for {connector_name}")
     return set()
 
@@ -254,6 +306,8 @@ async def _async_prescan_spreads_and_volumes(
             return await _async_fetch_bitget_tickers(session)
         if "bybit" in cn:
             return await _async_fetch_bybit_tickers(session)
+        if cn == "gate_io_perpetual":
+            return await _async_fetch_gate_tickers(session)
         return {}
 
     maker_tickers, taker_tickers = await asyncio.gather(
