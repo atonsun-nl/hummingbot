@@ -607,6 +607,10 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 ignored_pairs |= {p for p, until in hm.pair_reentry_after.items() if now < until}
                 occupied = {p for p in self._active_pairs if self._pair_occupied(p)}
 
+                for pair, *_ in self._spread_engine.spread_ranking:
+                    if pair in self._spread_engine.ws_universe and pair not in ignored_pairs:
+                        self._log_unavailable_account_fees(pair, now)
+
                 to_add, to_switch_out, rest_needing_ob = self._spread_engine.get_top_pairs(
                     self._active_pairs,
                     self._switching_pairs,
@@ -654,6 +658,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             best_spread, buy_spread, sell_spread, mid_price = spread_data
 
             min_eligible = self._spread_engine.min_eligible_raw_spread(pair)
+            self._log_unavailable_account_fees(pair, now)
             if best_spread < min_eligible * Decimal("0.5"):
                 executor_actions.extend(self._stop_idle_executors(pair))
                 if not self._pair_occupied(pair):
@@ -754,6 +759,13 @@ class XEMMPerpTieredScanner(StrategyV2Base):
 
         return executor_actions
 
+    def _log_unavailable_account_fees(self, pair, now):
+        if self.config.require_account_fees:
+            rates = [self._spread_engine.fee_rates(cn, pair)
+                     for cn in (self.config.maker_connector, self.config.taker_connector)]
+            if any(rate is None for rate in rates):
+                self._log_entry_block(pair, "ACCOUNT_FEES_UNAVAILABLE", now)
+
     def _log_entry_block(self, pair, reason, now):
         key = (pair, reason)
         if now - self._entry_block_log.get(key, -float("inf")) >= 60:
@@ -761,6 +773,23 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             details = ""
             if reason == "STALE_BOOK":
                 details = " " + self._spread_engine.book_diagnostics(pair)
+            elif reason in ("FULL_CYCLE_COST_OR_FEES", "ACCOUNT_FEES_UNAVAILABLE"):
+                fee_details = []
+                for cn in (self.config.maker_connector, self.config.taker_connector):
+                    connector = self.connectors.get(cn)
+                    accessor = getattr(connector, "account_fee_rates", None)
+                    cached = accessor(pair) if accessor else None
+                    if cached is None:
+                        status = "not loaded or unsupported"
+                    elif cached[2] > self.config.max_fee_age_sec:
+                        status = f"expired age={cached[2]:.1f}s"
+                    else:
+                        status = f"loaded age={cached[2]:.1f}s"
+                    diagnostic = getattr(connector, "account_fee_diagnostics", None)
+                    if diagnostic:
+                        status += " " + diagnostic(pair)
+                    fee_details.append(f"{cn}[{status}]")
+                details = " " + " ".join(fee_details)
             elif reason == "LEVERAGE_PENDING":
                 details = f" expected={self.config.leverage}x actual=" + ",".join(
                     f"{cn}:{self.connectors[cn].get_leverage(pair)}x"

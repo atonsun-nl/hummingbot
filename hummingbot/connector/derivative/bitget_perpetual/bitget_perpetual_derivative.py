@@ -1,5 +1,7 @@
 import asyncio
-from decimal import Decimal
+import re
+import time
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
 from bidict import bidict
@@ -55,6 +57,11 @@ class BitgetPerpetualDerivative(PerpetualDerivativePyBase):
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
         self._last_trade_history_timestamp = None
+        self._account_fee_cache = {}
+        self._account_fee_requests = set()
+        self._account_fee_attempts = {}
+        self._account_fee_errors = {}
+        self._account_fee_lock = asyncio.Lock()
 
         self._margin_mode = MarginMode.CROSS
 
@@ -344,10 +351,16 @@ class BitgetPerpetualDerivative(PerpetualDerivativePyBase):
         price: Decimal = s_decimal_NaN,
         is_maker: Optional[bool] = None
     ) -> TradeFeeBase:
-        is_maker = is_maker or (order_type is OrderType.LIMIT_MAKER)
+        is_maker = order_type is OrderType.LIMIT_MAKER if is_maker is None else is_maker
         trading_pair = combine_to_hb_trading_pair(base=base_currency, quote=quote_currency)
-        if trading_pair in self._trading_fees:
-            fee_schema: TradeFeeSchema = self._trading_fees[trading_pair]
+        cached = self.account_fee_rates(trading_pair)
+        # Use the last authenticated estimate, as Binance/Bybit do. Refresh cadence
+        # is not an expiry policy; strict consumers enforce their own maximum age.
+        if cached is not None:
+            fee_schema = TradeFeeSchema(maker_percent_fee_decimal=cached[0], taker_percent_fee_decimal=cached[1])
+        else:
+            fee_schema = self._trading_fees.get(trading_pair)
+        if fee_schema is not None:
             fee_rate = (
                 fee_schema.maker_percent_fee_decimal
                 if is_maker
@@ -370,6 +383,100 @@ class BitgetPerpetualDerivative(PerpetualDerivativePyBase):
                 price=price,
             )
         return fee
+
+    def account_fee_rates(self, trading_pair: str):
+        """Return authenticated rates and their monotonic age, or register demand."""
+        self._account_fee_requests.add(trading_pair)
+        cached = self._account_fee_cache.get(trading_pair)
+        if cached is None:
+            return None
+        maker, taker, timestamp = cached
+        return maker, taker, max(0.0, time.monotonic() - timestamp)
+
+    def account_fee_diagnostics(self, trading_pair: str) -> str:
+        cached = self.account_fee_rates(trading_pair)
+        age = "unavailable" if cached is None else f"{cached[2]:.1f}s"
+        reason = self._account_fee_errors.get(trading_pair, "loaded" if cached else "not loaded")
+        return f"source=bitget-classic-trade-rate age={age} status={reason}"
+
+    async def _trading_fees_polling_loop(self):
+        public_task = asyncio.create_task(self._public_trading_fees_polling_loop())
+        try:
+            while True:
+                await self._update_account_fees()
+                await self._sleep(5.0)
+        finally:
+            public_task.cancel()
+            await asyncio.gather(public_task, return_exceptions=True)
+
+    async def _public_trading_fees_polling_loop(self):
+        while True:
+            try:
+                await self._update_trading_fees()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger().warning("Bitget public fee refresh failed; retry in 60 seconds")
+                await self._sleep(60.0)
+            else:
+                await self._sleep(self.TRADING_FEES_INTERVAL)
+
+    async def _update_account_fees(self):
+        async with self._account_fee_lock:
+            pairs = set(self.trading_pairs or []) | self._account_fee_requests
+            for pair in sorted(pairs):
+                cached = self._account_fee_cache.get(pair)
+                now = time.monotonic()
+                if cached is not None and now - cached[2] < 300:
+                    continue
+                if now - self._account_fee_attempts.get(pair, -float("inf")) < 60:
+                    continue
+                self._account_fee_attempts[pair] = now
+                try:
+                    # Classic's mix endpoint does not identify product category in its response.
+                    # Restrict it to USDT futures to avoid attributing another product's rate.
+                    if (await self.product_type_associated_to_trading_pair(pair)) != CONSTANTS.USDT_PRODUCT_TYPE:
+                        raise ValueError("unsupported product category")
+                    symbol = await self.exchange_symbol_associated_to_pair(pair)
+                    response = await self._api_get(
+                        path_url=CONSTANTS.ACCOUNT_TRADE_RATE_ENDPOINT,
+                        params={"symbol": symbol, "businessType": "mix"},
+                        is_auth_required=True,
+                    )
+                    if not isinstance(response, dict):
+                        raise ValueError("invalid response envelope")
+                    if response.get("code") != CONSTANTS.RET_CODE_OK:
+                        code = response.get("code")
+                        reason = f"Bitget code={code}" if isinstance(code, str) and re.fullmatch(r"\d{5}", code) else "invalid API code"
+                        self._account_fee_errors[pair] = reason
+                        self.logger().warning(f"[ACCOUNT-FEES] Bitget {pair}: {reason}; retry in 60 seconds")
+                        continue
+                    row = response.get("data")
+                    if not isinstance(row, dict) or ("symbol" in row and row["symbol"] != symbol):
+                        raise ValueError("invalid response or symbol mismatch")
+                    raw_rates = (row.get("makerFeeRate"), row.get("takerFeeRate"))
+                    if any(not isinstance(rate, str) for rate in raw_rates):
+                        raise ValueError("invalid response rates")
+                    maker, taker = (Decimal(rate) for rate in raw_rates)
+                    if any(not rate.is_finite() or abs(rate) >= 1 for rate in (maker, taker)):
+                        raise ValueError("invalid response rates")
+                    self._account_fee_cache[pair] = (maker, taker, time.monotonic())
+                    self._account_fee_errors.pop(pair, None)
+                    if cached is None or cached[:2] != (maker, taker):
+                        self.logger().info(f"[ACCOUNT-FEES] Bitget {pair} maker={maker} taker={taker}")
+                except asyncio.CancelledError:
+                    raise
+                except (ValueError, InvalidOperation) as exc:
+                    safe_reasons = {"unsupported product category", "invalid response envelope",
+                                    "invalid response or symbol mismatch", "invalid response rates"}
+                    reason = str(exc) if str(exc) in safe_reasons else type(exc).__name__
+                    self._account_fee_errors[pair] = reason
+                    self.logger().warning(f"[ACCOUNT-FEES] Bitget {pair}: {reason}; retry in 60 seconds")
+                except Exception as exc:
+                    status = re.search(r"HTTP status is (\d{3})\b", str(exc))
+                    reason = f"HTTP status={status[1]}" if status else type(exc).__name__
+                    self._account_fee_errors[pair] = reason
+                    self.logger().warning(f"[ACCOUNT-FEES] Bitget {pair}: {reason}; retry in 60 seconds")
 
     async def _update_trading_fees(self):
         symbol_data = []

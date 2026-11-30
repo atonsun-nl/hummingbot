@@ -1524,6 +1524,109 @@ class BitgetPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.PerpetualD
 
         self.assertEqual(expected_trading_fees, self.exchange._trading_fees[self.trading_pair])
 
+    def test_account_fee_refresh_validation_and_retry(self):
+        self.exchange._set_trading_pair_symbol_map(bidict({self.exchange_trading_pair: self.trading_pair}))
+        response = {"code": "00000", "data": {"makerFeeRate": "-0.0001", "takerFeeRate": "0"}}
+        with patch.object(self.exchange, "_api_get", new_callable=AsyncMock, return_value=response) as request:
+            with patch("hummingbot.connector.derivative.bitget_perpetual.bitget_perpetual_derivative.time.monotonic",
+                       return_value=1000):
+                self.assertIsNone(self.exchange.account_fee_rates(self.trading_pair))
+                request.assert_not_called()
+                self.async_run_with_timeout(self.exchange._update_account_fees())
+                self.assertEqual(self.exchange.account_fee_rates(self.trading_pair),
+                                 (Decimal("-0.0001"), Decimal("0"), 0))
+                request.assert_awaited_once_with(
+                    path_url=CONSTANTS.ACCOUNT_TRADE_RATE_ENDPOINT,
+                    params={"symbol": self.exchange_trading_pair, "businessType": "mix"},
+                    is_auth_required=True)
+            old = self.exchange._account_fee_cache[self.trading_pair]
+            request.return_value = {"code": "00000", "data": {"makerFeeRate": "NaN", "takerFeeRate": "0"}}
+            with patch("hummingbot.connector.derivative.bitget_perpetual.bitget_perpetual_derivative.time.monotonic",
+                       return_value=1301):
+                self.async_run_with_timeout(self.exchange._update_account_fees())
+                self.async_run_with_timeout(self.exchange._update_account_fees())
+                self.assertEqual(self.exchange._account_fee_cache[self.trading_pair], old)
+                self.assertEqual(self.exchange.account_fee_rates(self.trading_pair)[2], 301)
+                self.assertEqual(request.await_count, 2)
+            request.return_value = response
+            with patch("hummingbot.connector.derivative.bitget_perpetual.bitget_perpetual_derivative.time.monotonic",
+                       return_value=1361):
+                self.async_run_with_timeout(self.exchange._update_account_fees())
+                self.assertEqual(self.exchange.account_fee_rates(self.trading_pair)[2], 0)
+
+    def test_account_fee_pairs_fail_independently(self):
+        other_pair = "ETH-USDT"
+        self.exchange._set_trading_pair_symbol_map(bidict({self.exchange_trading_pair: self.trading_pair,
+                                                          "ETHUSDT": other_pair}))
+        self.assertIsNone(self.exchange.account_fee_rates(other_pair))
+
+        async def response(**kwargs):
+            if kwargs["params"]["symbol"] == "ETHUSDT":
+                return {"code": "00000", "data": {"makerFeeRate": "0", "takerFeeRate": "0.0003"}}
+            raise TimeoutError()
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(side_effect=response)):
+            self.async_run_with_timeout(self.exchange._update_account_fees())
+        self.assertIsNone(self.exchange.account_fee_rates(self.trading_pair))
+        self.assertEqual(self.exchange.account_fee_rates(other_pair)[:2], (Decimal("0"), Decimal("0.0003")))
+
+    def test_account_fee_rejects_invalid_responses(self):
+        self.exchange._set_trading_pair_symbol_map(bidict({self.exchange_trading_pair: self.trading_pair}))
+        bad_rows = [None, {}, {"makerFeeRate": None, "takerFeeRate": "0"},
+                    {"makerFeeRate": "Infinity", "takerFeeRate": "0"},
+                    {"makerFeeRate": "1", "takerFeeRate": "0"},
+                    {"symbol": "OTHER", "makerFeeRate": "0", "takerFeeRate": "0"}]
+        for row in bad_rows:
+            with self.subTest(row=row):
+                self.exchange._account_fee_attempts.clear()
+                with patch.object(self.exchange, "_api_get", new=AsyncMock(return_value={"code": "00000", "data": row})):
+                    self.async_run_with_timeout(self.exchange._update_account_fees())
+                self.assertIsNone(self.exchange.account_fee_rates(self.trading_pair))
+
+    def test_account_fee_precedence_and_public_fallback(self):
+        self.exchange._trading_fees[self.trading_pair] = TradeFeeSchema(
+            maker_percent_fee_decimal=Decimal("0.0004"), taker_percent_fee_decimal=Decimal("0.0006"))
+        args = dict(base_currency=self.base_asset, quote_currency=self.quote_asset,
+                    order_type=OrderType.LIMIT_MAKER, order_side=TradeType.BUY,
+                    position_action=PositionAction.OPEN, amount=Decimal("1"))
+        with patch("hummingbot.connector.derivative.bitget_perpetual.bitget_perpetual_derivative.time.monotonic",
+                   return_value=1000):
+            self.assertEqual(self.exchange._get_fee(**args).percent, Decimal("0.0004"))
+            self.exchange._account_fee_cache[self.trading_pair] = (Decimal("-0.0001"), Decimal("0"), 1000)
+            self.assertEqual(self.exchange._get_fee(**args).percent, Decimal("-0.0001"))
+            self.assertEqual(self.exchange._get_fee(**args, is_maker=False).percent, Decimal("0"))
+        with patch("hummingbot.connector.derivative.bitget_perpetual.bitget_perpetual_derivative.time.monotonic",
+                   return_value=1301):
+            self.assertEqual(self.exchange._get_fee(**args).percent, Decimal("-0.0001"))
+
+    def test_account_fee_api_error_and_cancellation(self):
+        self.exchange._set_trading_pair_symbol_map(bidict({self.exchange_trading_pair: self.trading_pair}))
+        old = (Decimal("0.0001"), Decimal("0.0002"), 1.0)
+        self.exchange._account_fee_cache[self.trading_pair] = old
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(return_value={"code": "40006"})):
+            self.async_run_with_timeout(self.exchange._update_account_fees())
+        self.assertEqual(self.exchange._account_fee_cache[self.trading_pair], old)
+        self.assertIn("code=40006", self.exchange.account_fee_diagnostics(self.trading_pair))
+        self.exchange._account_fee_attempts.clear()
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                self.async_run_with_timeout(self.exchange._update_account_fees())
+        self.assertEqual(self.exchange._account_fee_cache[self.trading_pair], old)
+
+    def test_account_fee_transport_errors_are_safe_and_distinct(self):
+        self.exchange._set_trading_pair_symbol_map(bidict({self.exchange_trading_pair: self.trading_pair}))
+        for status in (401, 403, 429, 500):
+            self.exchange._account_fee_attempts.clear()
+            error = IOError(f"HTTP status is {status}. Error: secret_signature_and_full_response")
+            with patch.object(self.exchange, "_api_get", new=AsyncMock(side_effect=error)):
+                self.async_run_with_timeout(self.exchange._update_account_fees())
+            diagnostic = self.exchange.account_fee_diagnostics(self.trading_pair)
+            self.assertIn(f"status={status}", diagnostic)
+            self.assertNotIn("secret_signature", diagnostic)
+        self.exchange._account_fee_attempts.clear()
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(side_effect=TimeoutError)):
+            self.async_run_with_timeout(self.exchange._update_account_fees())
+        self.assertIn("TimeoutError", self.exchange.account_fee_diagnostics(self.trading_pair))
+
     def test_collateral_token_balance_updated_when_processing_order_creation_update(self):
         self.exchange._set_current_timestamp(1640780000)
         self.exchange._account_balances[self.quote_asset] = Decimal("10000")

@@ -61,6 +61,7 @@ PUBLIC_OPEN_INTEREST_ENDPOINT = "/api/v2/mix/market/open-interest"
 PUBLIC_SYMBOL_PRICE_ENDPOINT = "/api/v2/mix/market/symbol-price"
 PUBLIC_TIME_ENDPOINT = "/api/v2/public/time"
 PUBLIC_FUNDING_TIME_ENDPOINT = "/api/v2/mix/market/funding-time"
+ACCOUNT_TRADE_RATE_ENDPOINT = "/api/v2/common/trade-rate"
 
 SET_LEVERAGE_ENDPOINT = "/api/v2/mix/account/set-leverage"
 ALL_POSITIONS_ENDPOINT = "/api/v2/mix/position/all-position"
@@ -100,6 +101,7 @@ RET_CODE_API_KEY_EXPIRED = "40014"
 
 
 RATE_LIMITS = [
+    RateLimit(limit_id=ACCOUNT_TRADE_RATE_ENDPOINT, limit=10, time_interval=1),
     RateLimit(limit_id=PUBLIC_TICKER_ENDPOINT, limit=20, time_interval=1),
     RateLimit(limit_id=PUBLIC_CONTRACTS_ENDPOINT, limit=20, time_interval=1),
     RateLimit(limit_id=PUBLIC_ORDERBOOK_ENDPOINT, limit=20, time_interval=1),
