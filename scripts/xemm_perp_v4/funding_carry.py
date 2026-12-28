@@ -6,6 +6,7 @@ from typing import Dict, Optional, Tuple
 from hummingbot.core.data_type.common import TradeType
 
 from .config import XEMMPerpTieredScannerConfig
+from .execution_math import is_lighter, venue_pair
 
 
 class FundingCarryEngine:
@@ -18,12 +19,14 @@ class FundingCarryEngine:
         if connector is None:
             return Decimal("0"), None
         try:
-            info = connector.get_funding_info(pair)
+            info = connector.get_funding_info(venue_pair(connector_name, pair))
             return Decimal(str(info.rate)), float(info.next_funding_utc_timestamp)
         except Exception:
             return Decimal("0"), None
 
     def _interval_hours(self, connector_name: str) -> Decimal:
+        if is_lighter(connector_name):
+            return Decimal("1")
         if connector_name == self.config.maker_connector:
             return Decimal(str(self.config.maker_funding_interval_hours))
         return Decimal(str(self.config.taker_funding_interval_hours))
@@ -59,13 +62,13 @@ class FundingCarryEngine:
         return long_positive or short_positive
 
     def margin_health(self, pair: str, *connector_names: str) -> Decimal:
-        quote = pair.split("-")[-1]
         ratios = []
         for connector_name in connector_names:
             connector = self.connectors.get(connector_name)
             if connector is None:
                 continue
             try:
+                quote = venue_pair(connector_name, pair).rsplit("-", 1)[1]
                 total = Decimal(str(connector.get_balance(quote)))
                 available = Decimal(str(connector.get_available_balance(quote)))
                 if total > 0:

@@ -1168,3 +1168,157 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.assertEqual(len(result["controller2"]["executors"]), 0)
         self.assertEqual(len(result["controller3"]["executors"]), 0)
         self.assertEqual(len(result["controller3"]["positions"]), 0)
+
+    def test_initialize_skips_multi_market_position_hold_executors_without_crash(self):
+        from contextlib import ExitStack
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from hummingbot.model.executors import Executors
+        from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
+        from hummingbot.strategy_v2.executors.data_types import ConnectorPair
+        from hummingbot.strategy_v2.executors.xemm_executor.data_types import XEMMExecutorConfig
+
+        configs = [
+            ArbitrageExecutorConfig(
+                id="arb-1",
+                timestamp=100,
+                buying_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USDT"),
+                selling_market=ConnectorPair(connector_name="kucoin", trading_pair="ETH-USDT"),
+                order_amount=Decimal("1"),
+                min_profitability=Decimal("0.01"),
+                controller_id="other_ctrl",
+            ),
+            XEMMExecutorConfig(
+                id="vxemm-1",
+                timestamp=100,
+                buying_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USDT"),
+                selling_market=ConnectorPair(connector_name="kucoin", trading_pair="ETH-USDT"),
+                maker_side=TradeType.BUY,
+                order_amount=Decimal("1"),
+                min_profitability=Decimal("0.001"),
+                target_profitability=Decimal("0.002"),
+                max_profitability=Decimal("0.01"),
+                controller_id="other_ctrl",
+            ),
+        ]
+
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            engine = create_engine(f"sqlite:///{Path(temp).as_posix()}/multi_market.sqlite")
+            stack.callback(engine.dispose)
+            for model in (Executors, Position):
+                model.__table__.create(engine)
+            sessions = sessionmaker(bind=engine)
+            recorder = MarketsRecorder.__new__(MarketsRecorder)
+            recorder._sql_manager = SimpleNamespace(get_new_session=sessions)
+            for cfg in configs:
+                info = ExecutorInfo(
+                    id=cfg.id,
+                    timestamp=100,
+                    type=cfg.type,
+                    status=RunnableStatus.TERMINATED,
+                    config=cfg,
+                    net_pnl_pct=Decimal("0"),
+                    net_pnl_quote=Decimal("0"),
+                    cum_fees_quote=Decimal("0"),
+                    filled_amount_quote=Decimal("100"),
+                    is_active=False,
+                    is_trading=False,
+                    close_timestamp=101,
+                    close_type=CloseType.POSITION_HOLD,
+                    controller_id="other_ctrl",
+                    custom_info={},
+                )
+                recorder.store_or_update_executor(SimpleNamespace(config=cfg, executor_info=info))
+
+            strategy = SimpleNamespace(
+                controllers={"my_ctrl": MagicMock()},
+                connectors={},
+                markets={},
+                current_timestamp=200,
+                market_data_provider=SimpleNamespace(get_price_by_type=lambda *args: Decimal("100")),
+            )
+            with patch.object(MarketsRecorder, "get_instance", return_value=recorder):
+                orchestrator = ExecutorOrchestrator(strategy)
+            self.assertIn("my_ctrl", orchestrator.cached_performance)
+            self.assertEqual([], orchestrator.positions_held["my_ctrl"])
+
+    def test_ordinary_hedge_short_closed_to_zero_preserves_sell_bucket_on_reload(self):
+        from contextlib import ExitStack
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from hummingbot.core.data_type.common import PositionMode
+        from hummingbot.model.executors import Executors
+
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            engine = create_engine(f"sqlite:///{Path(temp).as_posix()}/hedge_close.sqlite")
+            stack.callback(engine.dispose)
+            for model in (Executors, Position):
+                model.__table__.create(engine)
+            sessions = sessionmaker(bind=engine)
+            recorder = MarketsRecorder.__new__(MarketsRecorder)
+            recorder._sql_manager = SimpleNamespace(get_new_session=sessions)
+            with sessions() as session, session.begin():
+                session.add(Position(
+                    id="buy-1",
+                    controller_id="c1",
+                    connector_name="binance_perpetual",
+                    trading_pair="ETH-USDT",
+                    side="BUY",
+                    xemm_bucket="STANDARD",
+                    timestamp=1000,
+                    volume_traded_quote=Decimal("1000"),
+                    amount=Decimal("1"),
+                    breakeven_price=Decimal("1000"),
+                    unrealized_pnl_quote=Decimal("0"),
+                    realized_pnl_quote=Decimal("0"),
+                    cum_fees_quote=Decimal("1"),
+                ))
+                session.add(Position(
+                    id="sell-1",
+                    controller_id="c1",
+                    connector_name="binance_perpetual",
+                    trading_pair="ETH-USDT",
+                    side="SELL",
+                    xemm_bucket="STANDARD",
+                    timestamp=1000,
+                    volume_traded_quote=Decimal("1000"),
+                    amount=Decimal("1"),
+                    breakeven_price=Decimal("1000"),
+                    unrealized_pnl_quote=Decimal("0"),
+                    realized_pnl_quote=Decimal("0"),
+                    cum_fees_quote=Decimal("1"),
+                ))
+
+            strategy = SimpleNamespace(
+                controllers={"c1": MagicMock()},
+                connectors={"binance_perpetual": SimpleNamespace(position_mode=PositionMode.HEDGE)},
+                markets={"binance_perpetual": {"ETH-USDT"}},
+                current_timestamp=200,
+                market_data_provider=SimpleNamespace(get_price_by_type=lambda *args: Decimal("1000")),
+            )
+            with patch.object(MarketsRecorder, "get_instance", return_value=recorder):
+                orchestrator = ExecutorOrchestrator(strategy)
+                short_hold = next(p for p in orchestrator.positions_held["c1"] if p.side == TradeType.SELL)
+                short_hold._process_order(is_buy=True, amount_base=Decimal("1"), amount_quote=Decimal("1000"))
+                orchestrator.store_all_positions()
+
+                saved = {row.id: row for row in recorder.get_all_positions()}
+                self.assertEqual(("BUY", "STANDARD", Decimal("1")),
+                                 (saved["buy-1"].side, saved["buy-1"].xemm_bucket, saved["buy-1"].amount))
+                self.assertEqual(("SELL", "STANDARD", Decimal("0")),
+                                 (saved["sell-1"].side, saved["sell-1"].xemm_bucket, saved["sell-1"].amount))
+
+                reloaded = ExecutorOrchestrator(strategy)
+                by_id = {p.db_id: p for p in reloaded.positions_held["c1"]}
+                self.assertEqual((TradeType.BUY, Decimal("1")), (by_id["buy-1"].side, by_id["buy-1"].net_amount_base))
+                self.assertEqual((TradeType.SELL, Decimal("0")), (by_id["sell-1"].side, by_id["sell-1"].net_amount_base))

@@ -2044,7 +2044,8 @@ class BinancePerpetualDerivativeUnitTest(IsolatedAsyncioWrapperTestCase):
             "INFO",
             "Order OID1 has failed. Order Update: OrderUpdate(trading_pair='COINALPHA-HBOT', "
             "update_timestamp=1640780000.0, new_state=<OrderState.FAILED: 6>, client_order_id='OID1', "
-            "exchange_order_id=None, misc_updates={'error_message': 'Order amount 2 is lower than minimum order size 3 "
+            "exchange_order_id=None, misc_updates={'failure_stage': 'validation', "
+            "'error_message': 'Order amount 2 is lower than minimum order size 3 "
             "for the pair COINALPHA-HBOT. The order will not be created.', 'error_type': 'ValueError'})"
         ))
 

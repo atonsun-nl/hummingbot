@@ -14,6 +14,7 @@ class UserStreamTrackerDataSource(metaclass=ABCMeta):
 
     def __init__(self):
         self._ws_assistant: Optional[WSAssistant] = None
+        self.connection_id = None
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -45,6 +46,7 @@ class UserStreamTrackerDataSource(metaclass=ABCMeta):
                 self._ws_assistant = await self._connected_websocket_assistant()
                 await self._subscribe_channels(websocket_assistant=self._ws_assistant)
                 await self._send_ping(websocket_assistant=self._ws_assistant)  # to update last_recv_timestamp
+                self.connection_id = object()
                 await self._process_websocket_messages(websocket_assistant=self._ws_assistant, queue=output)
             except asyncio.CancelledError:
                 raise
@@ -54,6 +56,7 @@ class UserStreamTrackerDataSource(metaclass=ABCMeta):
                 self.logger().exception("Unexpected error while listening to user stream. Retrying after 5 seconds...")
                 await self._sleep(1.0)
             finally:
+                self.connection_id = None
                 await self._on_user_stream_interruption(websocket_assistant=self._ws_assistant)
                 self._ws_assistant = None
 

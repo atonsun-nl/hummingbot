@@ -12,10 +12,12 @@ from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.model.db_migration.transformations import (
     AddFundingPaymentIdentity,
     AddTradeFeeInQuote,
+    AddXEMMPositionBucket,
     ConvertPriceAndAmountColumnsToBigint,
     MakeFundingPaymentRateNullable,
 )
 from hummingbot.model.funding_payment import FundingPayment
+from hummingbot.model.position import Position
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 
 
@@ -56,6 +58,40 @@ class AddTradeFeeInQuoteTests(TestCase):
 
     def test_to_version(self):
         self.assertEqual(20230516, AddTradeFeeInQuote(self).to_version)
+
+
+class AddXEMMPositionBucketTests(TestCase):
+    def test_upgrade_preserves_legacy_position_and_can_run_twice(self):
+        with TemporaryDirectory() as temporary:
+            db_path = str(Path(temporary) / "positions.sqlite")
+            engine = create_engine(f"sqlite:///{db_path}")
+            try:
+                with engine.begin() as connection:
+                    Position.__table__.create(connection)
+                    connection.exec_driver_sql('ALTER TABLE "Position" DROP COLUMN xemm_bucket')
+                    connection.exec_driver_sql(
+                        'INSERT INTO "Position" (id, controller_id, connector_name, side, trading_pair, timestamp, '
+                        'volume_traded_quote, amount, breakeven_price, unrealized_pnl_quote, realized_pnl_quote, '
+                        'cum_fees_quote) VALUES (\'legacy\', \'main\', \'maker\', \'BUY\', \'TEST-USDC\', '
+                        '1, 100000000, 1000000, 100000000, 0, 0, 30000)'
+                    )
+                    connection.exec_driver_sql('CREATE TABLE "Metadata" (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+                    connection.exec_driver_sql('INSERT INTO "Metadata" VALUES (\'local_db_version\', \'2026102501\')')
+            finally:
+                engine.dispose()
+            manager = SQLConnectionManager(
+                ClientConfigAdapter(ClientConfigMap()), SQLConnectionType.TRADE_FILLS, db_path=db_path
+            )
+            try:
+                AddXEMMPositionBucket(self).apply(manager)
+                with manager.get_new_session() as session:
+                    row = session.query(Position).one()
+                    self.assertEqual("legacy", row.id)
+                    self.assertEqual("100", str(row.volume_traded_quote))
+                    self.assertIsNone(row.xemm_bucket)
+                    self.assertEqual(manager.LOCAL_DB_VERSION_VALUE, manager.get_local_db_version(session).value)
+            finally:
+                manager.engine.dispose()
 
 
 class MakeFundingPaymentRateNullableTests(TestCase):

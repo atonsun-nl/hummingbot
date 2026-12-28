@@ -512,6 +512,7 @@ class StrategyV2Base(StrategyPyBase):
         if self.controllers:
             # Controller sections
             performance_data = []
+            performance_reports = []
 
             for controller_id, controller in self.controllers.items():
                 lines.append(f"\n{'=' * 60}")
@@ -563,13 +564,15 @@ class StrategyV2Base(StrategyPyBase):
                 # Collect performance data for summary table
                 performance_report = self.get_performance_report(controller_id)
                 if performance_report:
+                    performance_reports.append(performance_report)
                     performance_data.append({
                         "Controller": controller_id,
-                        "Realized PnL": f"{performance_report.realized_pnl_quote:.2f}",
-                        "Unrealized PnL": f"{performance_report.unrealized_pnl_quote:.2f}",
-                        "Global PnL": f"{performance_report.global_pnl_quote:.2f}",
-                        "Global PnL %": f"{performance_report.global_pnl_pct:.2f}%",
-                        "Volume Traded": f"{performance_report.volume_traded:.2f}"
+                        "Realized PnL": f"{performance_report.realized_pnl_quote:.2f}" if performance_report.pnl_available else "N/A (FX pending)",
+                        "Unrealized PnL": f"{performance_report.unrealized_pnl_quote:.2f}" if performance_report.pnl_available else "N/A (FX pending)",
+                        "Global PnL": f"{performance_report.global_pnl_quote:.2f}" if performance_report.pnl_available else "N/A (FX pending)",
+                        "Global PnL %": f"{performance_report.global_pnl_pct:.2f}%" if performance_report.pnl_available else "N/A (FX pending)",
+                        "Volume Traded": (f"{performance_report.volume_traded:.2f}"
+                                          if performance_report.volume_available else "N/A (FX pending)")
                     })
 
             # Performance summary table
@@ -579,20 +582,22 @@ class StrategyV2Base(StrategyPyBase):
                 lines.append(f"{'=' * 80}")
 
                 # Calculate global totals
-                global_realized = sum(Decimal(p["Realized PnL"]) for p in performance_data)
-                global_unrealized = sum(Decimal(p["Unrealized PnL"]) for p in performance_data)
+                global_available = all(report.pnl_available for report in performance_reports)
+                global_volume_available = all(report.volume_available for report in performance_reports)
+                global_realized = sum((report.realized_pnl_quote for report in performance_reports), Decimal("0"))
+                global_unrealized = sum((report.unrealized_pnl_quote for report in performance_reports), Decimal("0"))
                 global_total = global_realized + global_unrealized
-                global_volume = sum(Decimal(p["Volume Traded"]) for p in performance_data)
+                global_volume = sum((report.volume_traded for report in performance_reports), Decimal("0"))
                 global_pnl_pct = (global_total / global_volume) * 100 if global_volume > 0 else Decimal(0)
 
                 # Add global row
                 performance_data.append({
                     "Controller": "GLOBAL TOTAL",
-                    "Realized PnL": f"{global_realized:.2f}",
-                    "Unrealized PnL": f"{global_unrealized:.2f}",
-                    "Global PnL": f"{global_total:.2f}",
-                    "Global PnL %": f"{global_pnl_pct:.2f}%",
-                    "Volume Traded": f"{global_volume:.2f}"
+                    "Realized PnL": f"{global_realized:.2f}" if global_available else "N/A (FX pending)",
+                    "Unrealized PnL": f"{global_unrealized:.2f}" if global_available else "N/A (FX pending)",
+                    "Global PnL": f"{global_total:.2f}" if global_available else "N/A (FX pending)",
+                    "Global PnL %": f"{global_pnl_pct:.2f}%" if global_available else "N/A (FX pending)",
+                    "Volume Traded": f"{global_volume:.2f}" if global_volume_available else "N/A (FX pending)"
                 })
 
                 performance_df = pd.DataFrame(performance_data)
@@ -810,6 +815,7 @@ class StrategyV2Base(StrategyPyBase):
         Convert a list of executor handler info to a dataframe.
         """
         df = pd.DataFrame([ei.to_dict() for ei in executors_info])
+        df = df.drop(columns=["pnl_available", "fees_available"], errors="ignore")
         # Convert the enum values to integers
         df['status'] = df['status'].apply(lambda x: x.value)
 

@@ -290,6 +290,8 @@ class ClientOrderTracker:
             updated: bool = tracked_order.update_with_order_update(order_update)
             if updated:
                 self._trigger_order_creation(tracked_order, previous_state, order_update.new_state)
+            if updated or (tracked_order.client_order_id in self.active_orders
+                           and order_update.new_state in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED)):
                 self._trigger_order_completion(tracked_order, order_update)
         else:
             lost_order = self.fetch_lost_order(
@@ -386,7 +388,11 @@ class ClientOrderTracker:
                 order_id=order.client_order_id,
                 order_type=order.order_type,
                 error_type=misc_updates.get("error_type"),
-                error_message=misc_updates.get("error_message")
+                error_message=misc_updates.get("error_message"),
+                failure_stage=misc_updates.get("failure_stage"),
+                error_code=misc_updates.get("error_code"),
+                exchange=misc_updates.get("exchange"),
+                validation_context=misc_updates.get("validation_context"),
             ),
         )
 
@@ -424,6 +430,12 @@ class ClientOrderTracker:
         if tracked_order.is_open:
             return
 
+        terminal = (OrderState.CANCELED if tracked_order.is_cancelled
+                    else OrderState.FILLED if tracked_order.is_filled else OrderState.FAILED)
+        if terminal in tracked_order.terminal_events:
+            self.stop_tracking_order(tracked_order.client_order_id)
+            return
+        tracked_order.terminal_events.add(terminal)
         if tracked_order.is_cancelled:
             self._trigger_cancelled_event(tracked_order)
             self.logger().info(f"Successfully canceled order {tracked_order.client_order_id}.")

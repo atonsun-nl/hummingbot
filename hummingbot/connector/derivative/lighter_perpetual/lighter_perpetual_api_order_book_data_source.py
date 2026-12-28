@@ -12,7 +12,7 @@ from hummingbot.connector.derivative.lighter_perpetual.lighter_perpetual_order_b
 from hummingbot.core.data_type.funding_info import FundingInfo, FundingInfoUpdate
 from hummingbot.core.data_type.order_book_message import OrderBookMessage
 from hummingbot.core.data_type.perpetual_api_order_book_data_source import PerpetualAPIOrderBookDataSource
-from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 from hummingbot.logger import HummingbotLogger
@@ -25,6 +25,51 @@ if TYPE_CHECKING:
 
 class LighterPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
     _logger: Optional[HummingbotLogger] = None
+
+    @classmethod
+    async def market_metadata_snapshot(cls, domain: str):
+        async with web_utils.build_api_factory() as factory:
+            rest = await factory.get_rest_assistant()
+            data = await rest.execute_request(
+                url=web_utils.public_rest_url(CONSTANTS.ORDER_BOOK_DETAILS_PATH_URL, domain),
+                params={"filter": "all"}, method=RESTMethod.GET,
+                throttler_limit_id=CONSTANTS.ORDER_BOOK_DETAILS_PATH_URL,
+            )
+            if not isinstance(data, dict) or data.get("code") != 200:
+                raise IOError("Lighter market metadata request failed")
+            return data
+
+    @classmethod
+    async def market_stats_snapshot(cls, domain: str, market_ids: set[int]) -> Dict[int, Dict[str, Any]]:
+        """Sample executable quotes for untracked markets with one public subscription."""
+        if not market_ids:
+            return {}
+        stats = {}
+        async with web_utils.build_api_factory() as factory:
+            ws = await factory.get_ws_assistant()
+            try:
+                async with asyncio.timeout(5):
+                    await ws.connect(ws_url=web_utils.wss_url(domain=domain))
+                    await ws.send(WSJSONRequest(payload={"type": "subscribe", "channel": "market_stats/all"}))
+                    async for response in ws.iter_messages():
+                        message = response.data
+                        if message.get("type") == "ping":
+                            await ws.send(WSJSONRequest(payload={"type": "pong"}))
+                        if message.get("channel") != "market_stats:all":
+                            continue
+                        rows = message.get("market_stats", {})
+                        if not isinstance(rows, dict):
+                            continue
+                        for market_id, row in rows.items():
+                            if market_id.isdigit() and int(market_id) in market_ids and isinstance(row, dict):
+                                stats[int(market_id)] = row
+                        if market_ids <= stats.keys():
+                            break
+            except TimeoutError:
+                cls.logger().debug("Timed out sampling Lighter market stats (%d/%d).", len(stats), len(market_ids))
+            finally:
+                await ws.disconnect()
+        return stats
 
     def __init__(
         self,

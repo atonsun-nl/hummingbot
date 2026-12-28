@@ -27,7 +27,7 @@ from hummingbot.strategy_v2.executors.xemm_executor.xemm_executor import XEMMExe
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
-from .execution_math import common_base_amount
+from .execution_math import common_base_amount, quote_to_usdt, scanner_pair
 
 
 class PerpXEMMExecutor(XEMMExecutor):
@@ -48,6 +48,7 @@ class PerpXEMMExecutor(XEMMExecutor):
         self._maker_fees_quote = Decimal("0")
         self._taker_fees_quote = Decimal("0")
         self._unhedged_base = Decimal("0")
+        self._released_hedge_orders = set()
         self._partial_hedge_failures = 0
         self._maker_target_complete = False
         self._margin_entry_failed = False
@@ -129,7 +130,8 @@ class PerpXEMMExecutor(XEMMExecutor):
             order_type=OrderType.MARKET,
             order_side=self.taker_order_side,
             amount=self.config.order_amount,
-            price=mid_price,
+            price=(mid_price if self.maker_trading_pair == self.taker_trading_pair else self.get_price(
+                self.taker_connector, self.taker_trading_pair, price_type=PriceType.MidPrice)),
             leverage=Decimal(str(taker_leverage)),
             position_close=False,
         )
@@ -157,12 +159,19 @@ class PerpXEMMExecutor(XEMMExecutor):
         strategy_config = self._strategy_config()
         rates = self._strategy._spread_engine.fee_rates(self.maker_connector, self.maker_trading_pair)
         taker_rates = self._strategy._spread_engine.fee_rates(self.taker_connector, self.taker_trading_pair)
-        if rates is None or taker_rates is None or not self._strategy._spread_engine.books_fresh(self.maker_trading_pair):
+        pair = scanner_pair(self.maker_connector, self.maker_trading_pair)
+        if rates is None or taker_rates is None or not self._strategy._spread_engine.books_fresh(pair):
+            self.early_stop(keep_position=True)
+            return
+        try:
+            maker_rate = quote_to_usdt(self.maker_connector, self.maker_trading_pair)
+            taker_rate = quote_to_usdt(self.taker_connector, self.taker_trading_pair)
+        except ValueError:
             self.early_stop(keep_position=True)
             return
         reference = self.get_price(self.maker_connector, self.maker_trading_pair, PriceType.MidPrice)
         goal = max(self._entry_profit_target, strategy_config.min_close_profit_pct,
-                   strategy_config.min_close_profit_quote / (self.config.order_amount * reference))
+                   strategy_config.min_close_profit_quote / (self.config.order_amount * reference * maker_rate))
         # Native XEMM subtracts entry fees itself. Its target must also retain
         # both taker exit fees and all three execution reserves.
         floor = goal + rates[1] + taker_rates[1] + 3 * strategy_config.slippage_buffer_pct
@@ -170,9 +179,13 @@ class PerpXEMMExecutor(XEMMExecutor):
         self.config.min_profitability = max(self.config.min_profitability, floor)
         self.config.max_profitability = max(self.config.max_profitability, floor + Decimal("0.003"))
         await super().update_prices_and_tx_costs()
+        self._maker_target_price *= taker_rate / maker_rate
         self._clamp_maker_price_to_own_book()
 
     async def control_task(self):
+        await self._reconcile_uncertain_orders()
+        if self._uncertain_order_ids:
+            return
         # A readiness failure may move RUNNING to SHUTTING_DOWN inside update.
         if self.status == RunnableStatus.RUNNING:
             await self.update_prices_and_tx_costs()
@@ -267,8 +280,12 @@ class PerpXEMMExecutor(XEMMExecutor):
         max_quote = Decimal(str(getattr(strategy_config, "maker_slice_max_notional_quote", "50")))
         cap = Decimal(str(strategy_config.cycle_notional_cap_quote))
         depth_fraction = Decimal(str(getattr(strategy_config, "taker_top_volume_fraction", "0.35")))
-        child = min(remaining, max_quote / price, max(Decimal("0"), cap - self._maker_filled_quote) / price)
         try:
+            maker_rate = quote_to_usdt(self.maker_connector, self.maker_trading_pair)
+            taker_rate = quote_to_usdt(self.taker_connector, self.taker_trading_pair)
+            maker_usdt = price * maker_rate
+            child = min(remaining, max_quote / maker_usdt,
+                        max(Decimal("0"), cap - self._maker_filled_quote * maker_rate) / maker_usdt)
             taker_price = self.get_price(self.taker_connector, self.taker_trading_pair,
                                          PriceType.BestAsk if self.taker_order_side == TradeType.BUY else PriceType.BestBid)
             if not taker_price.is_finite() or taker_price <= 0:
@@ -277,8 +294,9 @@ class PerpXEMMExecutor(XEMMExecutor):
             hedge_reserved = sum((max(Decimal("0"), requested - self._hedge_filled_by_order.get(oid, Decimal("0")))
                                   for oid, requested in self._hedge_requested.items()
                                   if oid not in self._completed_order_ids), Decimal("0"))
-            taker_left = cap - self._taker_filled_quote - (hedge_reserved + self._unhedged_base) * taker_price
-            child = min(child, max(Decimal("0"), taker_left) / taker_price)
+            taker_usdt = taker_price * taker_rate
+            taker_left = cap - self._taker_filled_quote * taker_rate - (hedge_reserved + self._unhedged_base) * taker_usdt
+            child = min(child, max(Decimal("0"), taker_left) / taker_usdt)
             order_book = self.connectors[self.taker_connector].get_order_book(self.taker_trading_pair)
             entries = order_book.ask_entries() if self.taker_order_side == TradeType.BUY else order_book.bid_entries()
             top_amount = Decimal(str(next(entries).amount))
@@ -302,9 +320,9 @@ class PerpXEMMExecutor(XEMMExecutor):
                 Decimal(str(maker_rule.min_order_size or "0")),
                 Decimal(str(taker_rule.min_order_size or "0")),
                 Decimal(str(maker_rule.min_notional_size or "0")) / price,
-                Decimal(str(taker_rule.min_notional_size or "0")) / price,
+                Decimal(str(taker_rule.min_notional_size or "0")) / taker_price,
             )
-            if child < minimum or child * price < min_quote:
+            if child < minimum or child * maker_usdt < min_quote:
                 return Decimal("0")
         except Exception:
             self.logger().exception("[PerpXEMM] Maker child sizing unavailable")
@@ -316,7 +334,37 @@ class PerpXEMMExecutor(XEMMExecutor):
                 or getattr(self, "_margin_entry_failed", False) or self._risk_exit_requested):
             self.early_stop()
             return
-        if (not self._strategy._spread_engine.books_fresh(self.maker_trading_pair)
+        pair = scanner_pair(self.maker_connector, self.maker_trading_pair)
+        supported = [(cn, connector) for cn, connector in self.connectors.items()
+                     if callable(getattr(type(connector), "entry_account_clear", None))]
+        if self._unhedged_base > 0:
+            if self._entry_orders_terminal():
+                self._maker_target_complete = True
+                self._status = RunnableStatus.SHUTTING_DOWN
+                await self.control_shutdown_process()
+            return
+        if getattr(self._strategy._hedge_manager, "accounting_blocks_entry", False) is True:
+            return
+        if supported:
+            if not self._entry_orders_terminal():
+                return
+            expected = {
+                self.maker_connector: self._maker_filled_base * (1 if self.maker_order_side == TradeType.BUY else -1),
+                self.taker_connector: self._taker_filled_base * (1 if self.taker_order_side == TradeType.BUY else -1),
+            }
+            sessions = tuple(connector.private_connection_id for _, connector in supported)
+            if not await self._strategy._check_entry_accounts(pair, supported, expected):
+                return
+            await self.update_prices_and_tx_costs()
+            if self.status != RunnableStatus.RUNNING or getattr(self._strategy, "_is_stop_triggered", False):
+                return
+            if (sessions != tuple(connector.private_connection_id for _, connector in supported)
+                    or any(session is None or not connector.ready
+                           for session, (_, connector) in zip(sessions, supported))):
+                return
+            if getattr(self._strategy._hedge_manager, "accounting_blocks_entry", False) is True:
+                return
+        if (not self._strategy._spread_engine.books_fresh(pair)
                 or self._strategy._spread_engine.fee_rates(self.maker_connector, self.maker_trading_pair) is None
                 or self._strategy._spread_engine.fee_rates(self.taker_connector, self.taker_trading_pair) is None):
             self.early_stop(keep_position=True)
@@ -363,7 +411,7 @@ class PerpXEMMExecutor(XEMMExecutor):
         if (getattr(self._strategy, "_is_stop_triggered", False)
                 and getattr(self._strategy_config(), "flatten_on_stop", True)):
             return None
-        if self._unhedged_base <= 0:
+        if self._uncertain_order_ids or self._pending_order_failures or self._unhedged_base <= 0:
             return None
         reference_price = self.get_price(
             self.taker_connector,
@@ -427,6 +475,8 @@ class PerpXEMMExecutor(XEMMExecutor):
     ):
         if event.order_id not in self._maker_orders and event.order_id not in self._hedge_orders:
             return
+        if event.order_id in self._hedge_orders and event.order_id not in self._uncertain_order_ids:
+            self._release_hedge_residual(event.order_id)
         self._completed_order_ids.add(event.order_id)
         self._cancel_requested_ids.discard(event.order_id)
         if self.maker_order and self.maker_order.order_id == event.order_id:
@@ -465,6 +515,18 @@ class PerpXEMMExecutor(XEMMExecutor):
             self._hedge_filled_by_order[event.order_id] = (
                 self._hedge_filled_by_order.get(event.order_id, Decimal("0")) + amount
             )
+            if event.order_id in self._released_hedge_orders:
+                self._unhedged_base = max(Decimal("0"), self._unhedged_base - amount)
+
+    def _release_hedge_residual(self, order_id) -> Decimal:
+        if order_id in self._released_hedge_orders:
+            return Decimal("0")
+        self._released_hedge_orders.add(order_id)
+        requested = self._hedge_requested.get(order_id, Decimal("0"))
+        filled = self._hedge_filled_by_order.get(order_id, Decimal("0"))
+        residual = max(Decimal("0"), requested - filled)
+        self._unhedged_base += residual
+        return residual
 
     def process_order_completed_event(
         self,
@@ -491,7 +553,8 @@ class PerpXEMMExecutor(XEMMExecutor):
             self.logger().info(f"[PerpXEMM] Partial hedge {event.order_id} completed.")
 
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
-        if event.order_id not in self._maker_orders and event.order_id not in self._hedge_orders:
+        if (event.order_id in self._completed_order_ids
+                or event.order_id not in self._maker_orders and event.order_id not in self._hedge_orders):
             return
         self._pending_order_failures[event.order_id] = (_, market, event)
         asyncio.get_running_loop().call_soon(self._classify_order_failure, event.order_id)
@@ -502,27 +565,67 @@ class PerpXEMMExecutor(XEMMExecutor):
             return
         cn = self.maker_connector if order_id in self._maker_orders else self.taker_connector
         tracker = self.connectors[cn]._order_tracker
-        if order_id in tracker.lost_orders or order_id not in tracker.all_fillable_orders:
-            self._uncertain_order_ids.add(order_id)
+        child = self._maker_orders.get(order_id) or self._hedge_orders.get(order_id)
+        tracked = tracker.all_fillable_orders.get(order_id) or child.order
+        if tracked is not None:
+            child.order = tracked
+        event = args[2]
+        rejection = (getattr(event, "failure_stage", None) == "rejected"
+                     and getattr(event, "exchange", None) == self.connectors[cn].name)
+        local_validation = getattr(event, "failure_stage", None) == "validation"
+        if ((rejection or local_validation) and tracked is not None and order_id not in tracker.lost_orders
+                and tracked.is_failure and tracked.executed_amount_base == 0 and not tracked.order_fills):
+            if tracked.exchange_order_id in (None, ""):
+                self._confirmed_zero_fill_rejections.add(order_id)
+            self._process_confirmed_order_failure(*args)
+            return
+        self._uncertain_order_ids.add(order_id)
+        if order_id in tracker.lost_orders:
             self._strategy._hedge_manager.entry_halt_reason = "entry_order_status_uncertain"
             self.request_risk_exit()
             return
-        tracked = tracker.all_fillable_orders[order_id]
-        child = self._maker_orders.get(order_id) or self._hedge_orders.get(order_id)
-        child.order = tracked
-        # Only explicit rejection codes justify skipping identity/fill recovery.
-        # Generic transport errors and UNKNOWN identities remain uncertain.
-        message = getattr(args[2], "error_message", "") or ""
-        error_type = (getattr(args[2], "error_type", "") or "").lower()
-        transport_failure = any(token in error_type for token in ("timeout", "connection", "disconnect", "connector"))
-        rejection = not transport_failure and any(code in message
-                                                  for code in ("110007", "-2019", "-2027", "330005"))
-        local_validation = (getattr(args[2], "error_type", None) == "ValueError" and (
-            "The order will not be created." in message or "is not in the list of supported order types" in message))
-        if ((rejection or local_validation) and tracked.is_failure and tracked.exchange_order_id in (None, "")
-                and tracked.executed_amount_base == 0 and not tracked.order_fills):
-            self._confirmed_zero_fill_rejections.add(order_id)
-        self._process_confirmed_order_failure(*args)
+        if self.maker_order and self.maker_order.order_id != order_id:
+            self.early_stop(keep_position=True)
+
+    async def _reconcile_uncertain_orders(self):
+        if not self._uncertain_order_ids:
+            return
+        for oid in list(self._uncertain_order_ids):
+            if time.monotonic() - self._risk_exit_reconcile_ts.get(oid, -float("inf")) < 3:
+                continue
+            cn = self.maker_connector if oid in self._maker_orders else self.taker_connector
+            tracker = self.connectors[cn]._order_tracker
+            child = self._maker_orders.get(oid) or self._hedge_orders[oid]
+            tracked = tracker.all_fillable_orders.get(oid) or child.order
+            if tracked is None:
+                continue
+            self._risk_exit_reconcile_ts[oid] = time.monotonic()
+            if not await self._strategy._reconcile_native_order(cn, tracked):
+                if oid in self._maker_orders and tracked.current_state.name in ("OPEN", "PARTIALLY_FILLED"):
+                    self._strategy.cancel(cn, self.maker_trading_pair, oid)
+                continue
+            try:
+                await asyncio.wait_for(self.connectors[cn]._update_positions(), timeout=3)
+            except Exception:
+                self.logger().warning(f"[PerpXEMM] Position refresh pending for {oid}", exc_info=True)
+                continue
+            self._resolve_uncertain_order(oid)
+        self._flush_partial_hedge(force=True)
+
+    def _resolve_uncertain_order(self, oid):
+        if oid not in self._uncertain_order_ids:
+            return
+        self._pending_order_failures.pop(oid, None)
+        self._uncertain_order_ids.remove(oid)
+        self._completed_order_ids.add(oid)
+        if oid in self._hedge_orders:
+            residual = self._release_hedge_residual(oid)
+            if residual > 0:
+                self._partial_hedge_failures += 1
+                if self._partial_hedge_failures > int(self._strategy_config().max_partial_hedge_retries):
+                    self.request_risk_exit()
+        elif self.maker_order and self.maker_order.order_id == oid:
+            self.maker_order = None
 
     def is_confirmed_zero_fill_rejection(self, order_id):
         if (order_id not in self._confirmed_zero_fill_rejections or order_id in self._pending_order_failures
@@ -537,22 +640,15 @@ class PerpXEMMExecutor(XEMMExecutor):
             and tracked.executed_amount_base == 0 and not tracked.order_fills)))
 
     def _process_confirmed_order_failure(self, _, market, event):
-        margin_mode_errors = (
-            "margin mode does not match",
-            "marginMode",
-            "330005",
-        )
         err_msg = getattr(event, "error_message", "") or ""
-        insufficient_margin = any(token in err_msg.lower() for token in (
-            "110007", "not enough", "insufficient", "-2019", "-2027"))
+        code = str(getattr(event, "error_code", ""))
+        insufficient_margin = code in ("110007", "-2019", "-2027")
         if insufficient_margin:
             self._margin_entry_failed = True
             self._completed_order_ids.add(event.order_id)
             self.close_type = CloseType.INSUFFICIENT_BALANCE
             if event.order_id in self._hedge_orders:
-                requested = self._hedge_requested.get(event.order_id, Decimal("0"))
-                filled = self._hedge_filled_by_order.get(event.order_id, Decimal("0"))
-                self._unhedged_base += max(Decimal("0"), requested - filled)
+                self._release_hedge_residual(event.order_id)
             # Cancel the resting child and hand actual residuals to HedgeManager.
             # Repeating OPEN orders cannot repair an exhausted margin balance.
             for oid, tracked in self._maker_orders.items():
@@ -561,13 +657,11 @@ class PerpXEMMExecutor(XEMMExecutor):
             self._maker_target_complete = True
             self._status = RunnableStatus.SHUTTING_DOWN
             return
-        is_margin_error = any(tok in err_msg for tok in margin_mode_errors)
+        is_margin_error = code == "330005"
 
         if event.order_id in self._hedge_orders:
-            requested = self._hedge_requested.get(event.order_id, Decimal("0"))
-            filled = self._hedge_filled_by_order.get(event.order_id, Decimal("0"))
             self._completed_order_ids.add(event.order_id)
-            self._unhedged_base += max(Decimal("0"), requested - filled)
+            self._release_hedge_residual(event.order_id)
             self._partial_hedge_failures += 1
             retry_cap = int(getattr(self._strategy_config(), "max_partial_hedge_retries", 3))
             if self._partial_hedge_failures <= retry_cap:
@@ -603,13 +697,32 @@ class PerpXEMMExecutor(XEMMExecutor):
         if event.order_id in self._maker_orders:
             self._completed_order_ids.add(event.order_id)
             self._cancel_requested_ids.discard(event.order_id)
+            if self.maker_order and self.maker_order.order_id == event.order_id:
+                self.maker_order = None
+            if getattr(event, "failure_stage", None) == "validation":
+                self.early_stop(keep_position=True)
+            return
         super().process_order_failed_event(_, market, event)
 
+    async def get_quote_asset_conversion_rate(self):
+        return (quote_to_usdt(self.taker_connector, self.taker_trading_pair)
+                / quote_to_usdt(self.maker_connector, self.maker_trading_pair))
+
     async def control_update_maker_order(self):
-        if not self._strategy._spread_engine.books_fresh(self.maker_trading_pair):
+        if not self._strategy._spread_engine.books_fresh(scanner_pair(self.maker_connector, self.maker_trading_pair)):
             self.early_stop(keep_position=True)
             return
-        await self.update_current_trade_profitability()
+        try:
+            conversion = await self.get_quote_asset_conversion_rate()
+        except ValueError:
+            self.early_stop(keep_position=True)
+            return
+        if self.maker_order and self.maker_order.order:
+            maker_price = self.maker_order.order.price
+            normalized_taker = self._taker_result_price * conversion
+            self._current_trade_profitability = (
+                (normalized_taker - maker_price) / maker_price if self.maker_order_side == TradeType.BUY
+                else (maker_price - normalized_taker) / maker_price)
         outside = (
             self._current_trade_profitability - self._tx_cost_pct < self.config.min_profitability
             or self._current_trade_profitability - self._tx_cost_pct > self.config.max_profitability
@@ -664,8 +777,7 @@ class PerpXEMMExecutor(XEMMExecutor):
     def _entry_orders_terminal(self):
         if self._pending_order_failures:
             return False
-        if any(self._strategy._terminal_order_events.get(oid) not in ("CANCELED", "FILLED", "FAILED")
-               for oid in self._uncertain_order_ids):
+        if self._uncertain_order_ids:
             return False
         for cn, orders in ((self.maker_connector, self._maker_orders), (self.taker_connector, self._hedge_orders)):
             tracker = self.connectors[cn]._order_tracker
@@ -719,6 +831,16 @@ class PerpXEMMExecutor(XEMMExecutor):
         except Exception:
             pass
         fully_hedged = self._taker_filled_base + tolerance >= self._maker_filled_base
+        if maker_terminal and hedge_terminal and not fully_hedged and self._unhedged_base > 0:
+            reference = self.get_price(self.taker_connector, self.taker_trading_pair,
+                                       PriceType.BestAsk if self.taker_order_side == TradeType.BUY else PriceType.BestBid)
+            quantity = self.connectors[self.taker_connector].quantize_order_amount(
+                self.taker_trading_pair, self._unhedged_base)
+            if quantity <= 0 or quantity < self._minimum_hedge_amount(reference):
+                self.close_type = CloseType.POSITION_HOLD
+                self._maker_target_complete = True
+                self.stop()
+                return
         if (getattr(self._strategy, "_is_stop_triggered", False)
                 and getattr(self._strategy_config(), "flatten_on_stop", True)
                 and maker_terminal and hedge_terminal):
@@ -743,13 +865,16 @@ class PerpXEMMExecutor(XEMMExecutor):
 
     def get_custom_info(self) -> Dict:
         info = super().get_custom_info()
-        maker_notional = self._maker_filled_quote
+        maker_rate, taker_rate = self._reporting_quote_rates()
+        maker_notional = self._maker_filled_quote * maker_rate
+        taker_notional = self._taker_filled_quote * taker_rate
         gross = (
-            self._taker_filled_quote - self._maker_filled_quote
+            taker_notional - maker_notional
             if self.maker_order_side == TradeType.BUY
-            else self._maker_filled_quote - self._taker_filled_quote
+            else maker_notional - taker_notional
         )
-        fees = self.get_cum_fees_quote()
+        fees = self._maker_fees_quote * maker_rate + self._taker_fees_quote * taker_rate
+        basis = maker_notional if self._maker_filled_quote else Decimal("1")
         info.update({
             "maker_avg_fill_price": self.maker_average_fill_price,
             "taker_avg_fill_price": self.taker_average_fill_price,
@@ -757,28 +882,46 @@ class PerpXEMMExecutor(XEMMExecutor):
             "taker_filled_base": self._taker_filled_base,
             "hedged_amount_base": min(self._maker_filled_base, self._taker_filled_base),
             "entry_fee_quote": fees,
+            "maker_filled_notional_usdt": maker_notional,
+            "maker_filled_notional_native": self._maker_filled_quote,
+            "taker_filled_notional_native": self._taker_filled_quote,
+            "maker_entry_fee": self._maker_fees_quote,
+            "taker_entry_fee": self._taker_fees_quote,
             "entry_gross_pnl_quote": gross,
-            "realized_entry_spread_pct": gross / maker_notional if maker_notional > 0 else Decimal("0"),
-            "realized_entry_net_pct": (gross - fees) / maker_notional if maker_notional > 0 else Decimal("0"),
+            "entry_net_pnl_quote": gross - fees if self._maker_filled_base and self._taker_filled_base else Decimal("0"),
+            "realized_entry_spread_pct": gross / basis if self._maker_filled_base else Decimal("0"),
+            "realized_entry_net_pct": (gross - fees) / basis if self._maker_filled_base else Decimal("0"),
             "maker_order_ids": list(self._maker_orders),
             "taker_order_ids": list(self._hedge_orders),
         })
         return info
 
+    def _reporting_quote_rates(self):
+        rates = []
+        for connector, pair in ((self.maker_connector, self.maker_trading_pair),
+                                (self.taker_connector, self.taker_trading_pair)):
+            try:
+                rates.append(quote_to_usdt(connector, pair))
+            except ValueError:
+                rates.append(Decimal("NaN"))
+        return tuple(rates)
+
     def get_cum_fees_quote(self) -> Decimal:
-        return self._maker_fees_quote + self._taker_fees_quote
+        maker_rate, taker_rate = self._reporting_quote_rates()
+        return self._maker_fees_quote * maker_rate + self._taker_fees_quote * taker_rate
 
     def get_net_pnl_quote(self) -> Decimal:
         if self._maker_filled_base <= 0 or self._taker_filled_base <= 0:
             return Decimal("0")
-        if self.maker_order_side == TradeType.BUY:
-            gross = self._taker_filled_quote - self._maker_filled_quote
-        else:
-            gross = self._maker_filled_quote - self._taker_filled_quote
+        maker_rate, taker_rate = self._reporting_quote_rates()
+        gross = self._taker_filled_quote * taker_rate - self._maker_filled_quote * maker_rate
+        if self.maker_order_side == TradeType.SELL:
+            gross = -gross
         return gross - self.get_cum_fees_quote()
 
     def get_net_pnl_pct(self) -> Decimal:
-        return (
-            self.get_net_pnl_quote() / self._maker_filled_quote
-            if self._maker_filled_quote > 0 else Decimal("0")
-        )
+        maker_rate, _ = self._reporting_quote_rates()
+        notional = self._maker_filled_quote * maker_rate
+        if not notional.is_finite():
+            return Decimal("NaN")
+        return self.get_net_pnl_quote() / notional if notional > 0 else Decimal("0")

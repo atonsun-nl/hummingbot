@@ -18,7 +18,7 @@ from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
 from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.cancellation_result import CancellationResult
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.limit_order import LimitOrder
 from hummingbot.core.data_type.order_book import OrderBook
@@ -438,25 +438,31 @@ class ExchangePyBase(ExchangeBase, ABC):
         else:
             notional_size = price * quantized_amount
 
-        if order_type not in self.supported_order_types():
+        supported_types = self.supported_order_types()
+        validation_context = (self.order_validation_context(trading_rule, supported_types)
+                              if order.position == PositionAction.CLOSE else None)
+        if order_type not in supported_types:
             self.logger().error(f"{order_type} is not in the list of supported order types")
             self._update_order_after_failure(
                 order_id=order_id, trading_pair=trading_pair,
-                exception=ValueError(f"{order_type} is not in the list of supported order types"))
+                exception=ValueError(f"{order_type} is not in the list of supported order types"),
+                failure_stage="validation", validation_context=validation_context)
             return
 
         elif quantized_amount < trading_rule.min_order_size:
             self._update_order_after_failure(
                 order_id=order_id, trading_pair=trading_pair,
                 exception=ValueError(f"Order amount {amount} is lower than minimum order size {trading_rule.min_order_size} "
-                                     f"for the pair {trading_pair}. The order will not be created."))
+                                     f"for the pair {trading_pair}. The order will not be created."),
+                failure_stage="validation", validation_context=validation_context)
             return
 
         elif notional_size < trading_rule.min_notional_size:
             self._update_order_after_failure(
                 order_id=order_id, trading_pair=trading_pair,
                 exception=ValueError(f"Order notional {notional_size} is lower than minimum notional size {trading_rule.min_notional_size}"
-                                     f" for the pair {trading_pair}. The order will not be created."))
+                                     f" for the pair {trading_pair}. The order will not be created."),
+                failure_stage="validation", validation_context=validation_context)
             return
         try:
             await self._place_order_and_process_update(order=order, **kwargs,)
@@ -516,8 +522,23 @@ class ExchangePyBase(ExchangeBase, ABC):
         )
         self._update_order_after_failure(order_id=order_id, trading_pair=trading_pair, exception=exception)
 
-    def _update_order_after_failure(self, order_id: str, trading_pair: str, exception: Optional[Exception] = None):
-        misc_updates = {}
+    @staticmethod
+    def order_validation_context(rule, supported_types) -> tuple:
+        return (
+            *(getattr(rule, field, None) for field in (
+                "min_order_size", "max_order_size", "min_notional_size",
+                "min_base_amount_increment", "min_price_increment")),
+            tuple(order_type.value for order_type in supported_types),
+        )
+
+    def _update_order_after_failure(self, order_id: str, trading_pair: str,
+                                    exception: Optional[Exception] = None, failure_stage: Optional[str] = None,
+                                    validation_context: Optional[tuple] = None):
+        misc_updates = dict(getattr(exception, "order_failure", {}) or {})
+        if failure_stage is not None:
+            misc_updates["failure_stage"] = failure_stage
+        if validation_context is not None:
+            misc_updates["validation_context"] = validation_context
         if exception:
             misc_updates['error_message'] = str(exception)
             misc_updates['error_type'] = exception.__class__.__name__

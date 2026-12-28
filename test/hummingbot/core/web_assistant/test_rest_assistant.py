@@ -62,6 +62,21 @@ class RESTAssistantTest(IsolatedAsyncioWrapperTestCase):
         self.assertTrue(post_processor_ran)
         await aiohttp_client_session.close()
 
+    @aioresponses()
+    async def test_http_error_retains_structured_payload_and_plain_text(self, mocked_api):
+        url = "https://www.test.com/create"
+        async with aiohttp.ClientSession() as session:
+            assistant = RESTAssistant(RESTConnection(session), throttler=AsyncThrottler(rate_limits=[]))
+            for body, expected in (
+                ('{"code": -5022, "msg": "PostOnly rejected"}', {"code": -5022, "msg": "PostOnly rejected"}),
+                ("request 123330005000 timed out", None),
+            ):
+                mocked_api.post(url, status=400, body=body)
+                with self.assertRaises(IOError) as context:
+                    await assistant.execute_request(url=url, method=RESTMethod.POST, throttler_limit_id="create")
+                self.assertEqual(400, context.exception.http_status)
+                self.assertEqual(expected, context.exception.error_payload)
+
     @patch("hummingbot.core.web_assistant.connections.rest_connection.RESTConnection.call")
     async def test_rest_assistant_authenticates(self, mocked_call):
         url = "https://www.test.com/url"

@@ -79,6 +79,10 @@ class MarketOrderFailureEvent(NamedTuple):
     order_type: OrderType
     error_message: Optional[str] = None
     error_type: Optional[str] = None
+    failure_stage: Optional[str] = None
+    error_code: Optional[str] = None
+    exchange: Optional[str] = None
+    validation_context: Optional[tuple] = None
 
 
 @dataclass

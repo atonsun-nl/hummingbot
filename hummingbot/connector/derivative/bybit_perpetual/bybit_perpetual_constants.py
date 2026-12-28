@@ -77,6 +77,7 @@ SERVER_TIME_PATH_URL = {
 }
 
 # REST API Private Endpoints
+ACCOUNT_INFO_PATH_URL = {LINEAR_MARKET: "v5/account/info", NON_LINEAR_MARKET: "v5/account/info"}
 SET_LEVERAGE_PATH_URL = {
     LINEAR_MARKET: "v5/position/set-leverage",
     NON_LINEAR_MARKET: "v5/position/set-leverage"}

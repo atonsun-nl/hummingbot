@@ -8,15 +8,11 @@ upstream implementation contains the same fixes.
 import logging
 from decimal import Decimal
 from types import MethodType
-from typing import Any, Dict, Tuple
+from typing import Any, Dict
 
-from hummingbot.connector.derivative.bybit_perpetual import (
-    bybit_perpetual_constants as CONSTANTS,
-    bybit_perpetual_utils as bybit_utils,
-    bybit_perpetual_web_utils as web_utils,
-)
+from hummingbot.connector.derivative.bybit_perpetual import bybit_perpetual_web_utils as web_utils
 from hummingbot.connector.derivative.position import Position
-from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionMode, PositionSide
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
 _log = logging.getLogger("hummingbot.strategy.xemm_perp_v4.bybit_adapter")
@@ -80,46 +76,6 @@ async def _process_account_position_event_v4(self, position_msg: Dict[str, Any])
     safe_ensure_future(self._update_balances())
 
 
-async def _place_order_v4(
-    self,
-    order_id: str,
-    trading_pair: str,
-    amount: Decimal,
-    trade_type: TradeType,
-    order_type: OrderType,
-    price: Decimal,
-    position_action: PositionAction = PositionAction.NIL,
-    **kwargs,
-) -> Tuple[str, float]:
-    """Bybit v5 supports PostOnly although this connector omits LIMIT_MAKER."""
-    position_idx = self._get_position_idx(trade_type, position_action)
-    is_limit = order_type in (OrderType.LIMIT, OrderType.LIMIT_MAKER)
-    data = {
-        "category": "linear" if bybit_utils.is_linear_perpetual(trading_pair) else "inverse",
-        "side": "Buy" if trade_type == TradeType.BUY else "Sell",
-        "symbol": await self.exchange_symbol_associated_to_pair(trading_pair),
-        "qty": str(amount),
-        "timeInForce": "PostOnly" if order_type == OrderType.LIMIT_MAKER else CONSTANTS.DEFAULT_TIME_IN_FORCE,
-        "closeOnTrigger": position_action == PositionAction.CLOSE,
-        "orderLinkId": order_id,
-        "reduceOnly": position_action == PositionAction.CLOSE,
-        "positionIdx": position_idx,
-        "orderType": "Limit" if is_limit else CONSTANTS.ORDER_TYPE_MAP[order_type],
-    }
-    if is_limit:
-        data["price"] = str(price)
-    response = await self._api_post(
-        path_url=CONSTANTS.PLACE_ACTIVE_ORDER_PATH_URL,
-        data=data,
-        is_auth_required=True,
-        trading_pair=trading_pair,
-        headers={"referer": CONSTANTS.HBOT_BROKER_ID},
-        **kwargs,
-    )
-    self._validate_exchange_response(response, before_text="Error submitting order {order_id}: ")
-    return str(response["result"]["orderId"]), self.current_timestamp
-
-
 def install_bybit_runtime_fixes(connector) -> bool:
     """Install idempotent per-instance Bybit fixes. Returns True when applicable."""
     connector_name = str(getattr(connector, "name", "")).lower()
@@ -131,7 +87,6 @@ def install_bybit_runtime_fixes(connector) -> bool:
     connector._process_account_position_event = MethodType(
         _process_account_position_event_v4, connector
     )
-    connector._place_order = MethodType(_place_order_v4, connector)
     original_supported_order_types = connector.supported_order_types
 
     def supported_order_types_v4(self):

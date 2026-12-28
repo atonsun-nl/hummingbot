@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from hummingbot.core.data_type.common import PriceType, TradeType
 
 from .config import XEMMPerpTieredScannerConfig
+from .execution_math import is_lighter, quote_to_usdt, venue_pair
 
 
 @dataclass
@@ -74,7 +75,7 @@ class SpreadEngine:
     def fee_rates(self, connector_name: str, pair: str):
         connector = self.mdp.connectors.get(connector_name)
         accessor = getattr(connector, "account_fee_rates", None)
-        cached = accessor(pair) if accessor is not None else None
+        cached = accessor(venue_pair(connector_name, pair)) if accessor is not None else None
         if cached is not None:
             maker, taker, age = cached
             if (age <= self.config.max_fee_age_sec and maker.is_finite() and taker.is_finite()
@@ -88,8 +89,9 @@ class SpreadEngine:
         connector = self.mdp.connectors.get(connector_name)
         tracker = getattr(connector, "order_book_tracker", None)
         metrics = getattr(getattr(tracker, "metrics", None), "per_pair_metrics", {})
-        stamp = getattr(metrics.get(pair), "last_applied_timestamp", 0)
-        message_stamp = getattr(metrics.get(pair), "last_applied_message_timestamp", 0)
+        applied = metrics.get(venue_pair(connector_name, pair))
+        stamp = getattr(applied, "last_applied_timestamp", 0)
+        message_stamp = getattr(applied, "last_applied_message_timestamp", 0)
         local_now, source_now = time.perf_counter(), time.time()
         if not (0 < stamp <= local_now and 0 < message_stamp <= source_now + self.config.max_book_age_sec):
             return float("inf")
@@ -107,7 +109,7 @@ class SpreadEngine:
         for cn in (self.config.maker_connector, self.config.taker_connector):
             connector = self.mdp.connectors.get(cn)
             tracker = getattr(connector, "order_book_tracker", None)
-            metrics = getattr(getattr(tracker, "metrics", None), "per_pair_metrics", {}).get(pair)
+            metrics = getattr(getattr(tracker, "metrics", None), "per_pair_metrics", {}).get(venue_pair(cn, pair))
             stamp = getattr(metrics, "last_applied_timestamp", 0)
             message_stamp = getattr(metrics, "last_applied_message_timestamp", 0)
             reasons = []
@@ -150,14 +152,18 @@ class SpreadEngine:
 
     # ----------------------------------------------------------- spread calc
 
+    def _price_usdt(self, cn: str, pair: str, price_type: PriceType) -> Optional[Decimal]:
+        price = self.mdp.get_price_by_type(cn, venue_pair(cn, pair), price_type)
+        return Decimal(str(price)) * quote_to_usdt(cn, pair) if price is not None else None
+
     def calculate_spread(
         self, trading_pair: str
     ) -> Optional[Tuple[Decimal, Decimal, Decimal, Decimal]]:
         try:
-            maker_mid = self.mdp.get_price_by_type(
+            maker_mid = self._price_usdt(
                 self.config.maker_connector, trading_pair, PriceType.MidPrice
             )
-            taker_mid = self.mdp.get_price_by_type(
+            taker_mid = self._price_usdt(
                 self.config.taker_connector, trading_pair, PriceType.MidPrice
             )
             if maker_mid is None or taker_mid is None:
@@ -174,16 +180,16 @@ class SpreadEngine:
                 )
                 return None
 
-            maker_ask = self.mdp.get_price_by_type(
+            maker_ask = self._price_usdt(
                 self.config.maker_connector, trading_pair, PriceType.BestAsk
             )
-            maker_bid = self.mdp.get_price_by_type(
+            maker_bid = self._price_usdt(
                 self.config.maker_connector, trading_pair, PriceType.BestBid
             )
-            taker_ask = self.mdp.get_price_by_type(
+            taker_ask = self._price_usdt(
                 self.config.taker_connector, trading_pair, PriceType.BestAsk
             )
-            taker_bid = self.mdp.get_price_by_type(
+            taker_bid = self._price_usdt(
                 self.config.taker_connector, trading_pair, PriceType.BestBid
             )
             if any(p is None or p <= 0 for p in (maker_ask, maker_bid, taker_ask, taker_bid)):
@@ -216,10 +222,10 @@ class SpreadEngine:
         primary = self.config.maker_connector
         secondary = self.config.taker_connector
         try:
-            a_bid = self.mdp.get_price_by_type(primary, trading_pair, PriceType.BestBid)
-            a_ask = self.mdp.get_price_by_type(primary, trading_pair, PriceType.BestAsk)
-            b_bid = self.mdp.get_price_by_type(secondary, trading_pair, PriceType.BestBid)
-            b_ask = self.mdp.get_price_by_type(secondary, trading_pair, PriceType.BestAsk)
+            a_bid = self._price_usdt(primary, trading_pair, PriceType.BestBid)
+            a_ask = self._price_usdt(primary, trading_pair, PriceType.BestAsk)
+            b_bid = self._price_usdt(secondary, trading_pair, PriceType.BestBid)
+            b_ask = self._price_usdt(secondary, trading_pair, PriceType.BestAsk)
             if any(value is None or value <= 0 for value in (a_bid, a_ask, b_bid, b_ask)):
                 return {}
             return {
@@ -275,11 +281,20 @@ class SpreadEngine:
         taker_data = rest_ticker_cache.get(taker_cn, {}).get(taker_sym)
         if maker_data is None or taker_data is None:
             return None
-        maker_bid, maker_ask = maker_data
-        taker_bid, taker_ask = taker_data
+        try:
+            maker_rate = quote_to_usdt(maker_cn, trading_pair)
+            taker_rate = quote_to_usdt(taker_cn, trading_pair)
+        except ValueError:
+            return None
+        maker_bid, maker_ask = (price * maker_rate for price in maker_data)
+        taker_bid, taker_ask = (price * taker_rate for price in taker_data)
         maker_mid = (maker_bid + maker_ask) / Decimal("2")
         if maker_mid <= 0:
             return None
+        if is_lighter(maker_cn) or is_lighter(taker_cn):
+            taker_mid = (taker_bid + taker_ask) / Decimal("2")
+            if abs(maker_mid - taker_mid) / maker_mid > self.config.max_mark_divergence_pct:
+                return None
         if maker_ask <= 0 or taker_ask <= 0:
             return None
         buy_spread = (taker_bid - maker_ask) / maker_ask
@@ -295,13 +310,14 @@ class SpreadEngine:
             return True
         try:
             taker_connector = taker_connector or self.config.taker_connector
-            ob = self.mdp.get_order_book(taker_connector, trading_pair)
+            native_pair = venue_pair(taker_connector, trading_pair)
+            ob = self.mdp.get_order_book(taker_connector, native_pair)
             if ob is None:
                 return False
             taker_is_buy = (maker_side == TradeType.SELL)
             ref_price_type = PriceType.BestAsk if taker_is_buy else PriceType.BestBid
             ref_price = self.mdp.get_price_by_type(
-                taker_connector, trading_pair, ref_price_type
+                taker_connector, native_pair, ref_price_type
             )
             if not ref_price or ref_price <= 0:
                 return False
@@ -487,13 +503,14 @@ class SpreadEngine:
                 pass
         except Exception:
             pass
-        mid = self.mdp.get_price_by_type(connector_name, pair, PriceType.MidPrice)
+        mid = self.mdp.get_price_by_type(connector_name, venue_pair(connector_name, pair), PriceType.MidPrice)
         return (mid or Decimal("1")) * Decimal("0.0001")
 
     def tick_adjusted_price(
         self, connector_name: str, pair: str, base_price: Decimal,
         side: TradeType, connectors: dict = None, ticks: int = 1
     ) -> Decimal:
+        pair = venue_pair(connector_name, pair)
         tick = self.get_tick_size(connector_name, pair)
         # Try to get real tick size from connector trading rules
         if connectors:

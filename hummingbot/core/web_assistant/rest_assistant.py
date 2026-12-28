@@ -98,8 +98,14 @@ class RESTAssistant:
                 if not return_err:
                     error_response = await response.text()
                     error_text = "N/A" if "<html" in error_response else error_response
-                    raise IOError(f"Error executing request {method.name} {url}. HTTP status is {response.status}. "
-                                  f"Error: {error_text}")
+                    error = IOError(f"Error executing request {method.name} {url}. HTTP status is {response.status}. "
+                                    f"Error: {error_text}")
+                    error.http_status = response.status
+                    try:
+                        error.error_payload = json.loads(error_response)
+                    except (ValueError, TypeError):
+                        error.error_payload = None
+                    raise error
             return response
 
     async def call(self, request: RESTRequest, timeout: Optional[float] = None) -> RESTResponse:

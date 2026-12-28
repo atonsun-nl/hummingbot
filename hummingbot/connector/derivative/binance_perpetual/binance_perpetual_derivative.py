@@ -371,6 +371,11 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
             o_id = str(order_result["orderId"])
             transact_time = order_result["updateTime"] * 1e-3
         except IOError as e:
+            payload = getattr(e, "error_payload", None)
+            if (getattr(e, "http_status", None) == 400 and isinstance(payload, dict)
+                    and payload.get("code") in (-2019, -2027, -5022)):
+                e.order_failure = {"failure_stage": "rejected", "exchange": self.name,
+                                   "error_code": str(payload["code"])}
             error_description = str(e)
             is_server_overloaded = ("status is 503" in error_description
                                     and "Unknown error, please check your request or try again later." in error_description)
@@ -453,6 +458,7 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
             new_state=CONSTANTS.ORDER_STATE[order_update["status"]],
             client_order_id=order_update["clientOrderId"],
             exchange_order_id=order_update["orderId"],
+            misc_updates={"executed_amount_base": order_update.get("executedQty")},
         )
         return _order_update
 
@@ -708,6 +714,27 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
         for asset_name in asset_names_to_remove:
             del self._account_available_balances[asset_name]
             del self._account_balances[asset_name]
+
+    async def entry_account_clear(self, trading_pair: str, mode: PositionMode, margin_mode: str,
+                                  leverage: int, expected_amount: Decimal = Decimal("0")) -> bool:
+        symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        params = {"symbol": symbol}
+        orders, algo_orders, positions, settings, position_mode = await safe_gather(
+            self._api_get(path_url=CONSTANTS.OPEN_ORDERS_URL, params=params.copy(), is_auth_required=True),
+            self._api_get(path_url=CONSTANTS.OPEN_ALGO_ORDERS_URL, params=params.copy(), is_auth_required=True),
+            self._api_get(path_url=CONSTANTS.POSITION_INFORMATION_URL, params=params.copy(), is_auth_required=True),
+            self._api_get(path_url=CONSTANTS.SYMBOL_CONFIG_URL, params=params.copy(), is_auth_required=True),
+            self._fetch_account_position_mode(),
+        )
+        if not all(isinstance(rows, list) for rows in (orders, algo_orders, positions, settings)):
+            raise IOError("Invalid Binance account state response")
+        return (
+            not orders and not algo_orders and sum((Decimal(row["positionAmt"]) for row in positions), Decimal("0")) == expected_amount
+            and sum((abs(Decimal(row["positionAmt"])) for row in positions), Decimal("0")) == abs(expected_amount)
+            and position_mode == mode
+            and any(row["symbol"] == symbol and row["marginType"] == ("CROSSED" if margin_mode == "CROSS" else margin_mode)
+                    and int(row["leverage"]) == leverage for row in settings)
+        )
 
     async def _update_positions(self):
         positions = await self._api_get(path_url=CONSTANTS.POSITION_INFORMATION_URL,

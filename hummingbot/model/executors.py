@@ -54,6 +54,8 @@ class Executors(HummingbotBase):
             config=self.config,
             net_pnl_pct=Decimal(self.net_pnl_pct),
             net_pnl_quote=Decimal(self.net_pnl_quote),
+            pnl_available=(self.custom_info or {}).get("quote_valuation", {}).get("pnl_available", True),
+            fees_available=(self.custom_info or {}).get("quote_valuation", {}).get("fees_available", True),
             cum_fees_quote=Decimal(self.cum_fees_quote),
             filled_amount_quote=Decimal(self.filled_amount_quote),
             is_active=self.is_active,

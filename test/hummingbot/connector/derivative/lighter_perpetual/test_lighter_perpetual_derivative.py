@@ -33,7 +33,7 @@ class MockSignerClient:
         self.create_order = AsyncMock(return_value=(None, {"code": 200}, None))
         self.create_market_order = AsyncMock(return_value=(None, {"code": 200}, None))
         self.cancel_order = AsyncMock(return_value=(None, {"code": 200}, None))
-        self.update_leverage = AsyncMock(return_value=(None, {"code": 200}, None))
+        self.update_leverage = AsyncMock(return_value=(None, {"code": 200, "tx_hash": "leverage"}, None))
 
 
 class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.PerpetualDerivativeTests):
@@ -428,7 +428,7 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
                     "position": str(order.amount),
                     "avg_entry_price": str(order.price),
                     "unrealized_pnl": str(unrealized_pnl),
-                    "initial_margin_fraction": str(Decimal("1") / lev),
+                    "initial_margin_fraction": str(Decimal(int(Decimal("10000") / lev)) / 100),
                 }
             },
         }
@@ -734,11 +734,9 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
         mock_api: aioresponses,
         callback: Optional[Callable] = lambda *args, **kwargs: None,
     ):
-        async def _success(**kwargs):
-            callback()
-            return (None, {"code": 200}, None)
-
-        self.exchange._signer_client.update_leverage = AsyncMock(side_effect=_success)
+        mock_api.get(re.compile(r".*/api/v1/tx\?.*"),
+                     payload={"code": 200, "hash": "leverage", "status": CONSTANTS.TX_STATUS_EXECUTED},
+                     callback=lambda *args, **kwargs: callback())
 
     # ── Balance response override (lighter only has USDC) ──────────────────────
 
@@ -1180,10 +1178,264 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
         self.assertFalse(fail)
         self.assertIn("ONEWAY", msg)
 
+    async def test_entry_account_clear_requires_no_orders_or_position_on_native_pair(self):
+        for orders, positions, ready in (
+            ([], [], False),
+            ([{"client_order_id": "unknown"}], [], False),
+            ([], [{"market_id": 1, "position": "0.4"}], False),
+            ([], [{"market_id": 2, "position": "0.4"}], False),
+        ):
+            with self.subTest(orders=orders, positions=positions):
+                self.exchange._api_get = AsyncMock(side_effect=[
+                    {"code": 200, "orders": orders},
+                    {"code": 200, "accounts": [{"index": self.ACCOUNT_INDEX, "positions": positions}]},
+                ])
+                self.assertEqual(ready, await self.exchange.entry_account_clear(
+                    self.trading_pair, PositionMode.ONEWAY, "CROSS", 1))
+                req = self.exchange._api_get.await_args_list[0].kwargs
+                self.assertEqual(1, req["params"]["market_id"])
+        self.exchange._api_get = AsyncMock(side_effect=[
+            {"code": 503}, {"code": 200, "accounts": [{"index": self.ACCOUNT_INDEX, "positions": []}]},
+        ])
+        with self.assertRaises(IOError):
+            await self.exchange.entry_account_clear(self.trading_pair, PositionMode.ONEWAY, "CROSS", 1)
+
+    async def test_filled_requires_full_amount_and_status_accepts_exchange_id_only(self):
+        for side in (TradeType.BUY, TradeType.SELL):
+            order = InFlightOrder(
+                client_order_id="555", exchange_order_id="888", trading_pair=self.trading_pair,
+                order_type=OrderType.LIMIT, trade_type=side, amount=Decimal("1"), price=Decimal("100"),
+                creation_timestamp=0, initial_state=OrderState.OPEN)
+            self.exchange._order_tracker.start_tracking_order(order)
+            for announced in ("0.4", "0", None):
+                data = {"order_index": 888, "status": "filled", "filled_base_amount": announced}
+                self.assertIs(self.exchange._match_order(order, [data]), data)
+                self.exchange._find_order = AsyncMock(return_value=data)
+                self.exchange._trade_updates_for_order_index = AsyncMock(return_value=[])
+                status = await self.exchange._request_order_status(order)
+                self.assertEqual("555", status.client_order_id)
+                self.assertEqual(OrderState.PARTIALLY_FILLED, status.new_state)
+            data = {"order_index": 888, "client_order_id": "foreign"}
+            self.assertIsNone(self.exchange._match_order(order, [data]))
+            with self.assertRaises(ValueError):
+                self.exchange._confirm_order_index(order, data)
+            self.assertIsNone(self.exchange._match_order(order, [{"order_index": 999}]))
+            self.exchange._order_tracker.stop_tracking_order("555")
+
+    async def test_entry_settings_detect_same_session_changes(self):
+        for leverage in (1, 3, 5, 20):
+            for fields, valid in (
+                ({"margin_mode": 0,
+                  "initial_margin_fraction": str(Decimal(int(Decimal("10000") / leverage)) / 100)}, True),
+                ({"margin_mode": 0, "initial_margin_fraction": "0.3333"}, False),
+                ({"margin_mode": 1, "initial_margin_fraction": "0.1"}, False),
+                ({"margin_mode": 0}, False),
+                ({}, False),
+            ):
+                row = {"market_id": 1, "position": "0", **fields}
+                self.exchange._api_get = AsyncMock(side_effect=[
+                    {"code": 200, "orders": []},
+                    {"accounts": [{"index": self.ACCOUNT_INDEX, "positions": [row]}]},
+                ])
+                self.assertEqual(valid, await self.exchange.entry_account_clear(
+                    self.trading_pair, PositionMode.ONEWAY, "CROSS", leverage))
+
+    async def test_entry_snapshot_invalidates_confirmation_on_incomplete_fields(self):
+        row = {"market_id": 1, "position": "0.4", "sign": 1,
+               "margin_mode": 0, "initial_margin_fraction": "20.00"}
+        accounts = [{"index": self.ACCOUNT_INDEX}, {"index": self.ACCOUNT_INDEX, "positions": None}]
+        for field in ("sign", "market_id", "position", "margin_mode", "initial_margin_fraction"):
+            accounts.append({"index": self.ACCOUNT_INDEX, "positions": [
+                {key: value for key, value in row.items() if key != field}]})
+            accounts.append({"index": self.ACCOUNT_INDEX, "positions": [{**row, field: None}]})
+        for account in accounts:
+            with self.subTest(account=account):
+                self.exchange._leverage_confirmations = {self.trading_pair: ("session", 5)}
+                self.exchange._api_get = AsyncMock(side_effect=[
+                    {"code": 200, "orders": []}, {"accounts": [account]}])
+                self.assertFalse(await self.exchange.entry_account_clear(
+                    self.trading_pair, PositionMode.ONEWAY, "CROSS", 5, expected_amount=Decimal("0.4")))
+                self.assertNotIn(self.trading_pair, self.exchange._leverage_confirmations)
+
+    async def test_entry_snapshot_validates_all_market_ids_before_filtering(self):
+        current = {"market_id": 1, "position": "0", "margin_mode": 0,
+                   "initial_margin_fraction": "20.00"}
+        for market_id, valid in ((2, True), ("2", True), ("2.0", True),
+                                 ("NaN", False), ("sNaN", False), ("Infinity", False),
+                                 ("-Infinity", False), ("1.5", False), (1.5, False),
+                                 (-1, False), (None, False), (True, False), (2.0, False),
+                                 ("2_", False), ("1__2", False), ("2.0000000000000001", False)):
+            with self.subTest(market_id=market_id):
+                other = {**current, "market_id": market_id, "position": "0.4", "sign": 1}
+                self.exchange._leverage_confirmations = {self.trading_pair: ("session", 5)}
+                self.exchange._api_get = AsyncMock(side_effect=[
+                    {"code": 200, "orders": []},
+                    {"accounts": [{"index": self.ACCOUNT_INDEX, "positions": [current, other]}]}])
+                self.assertEqual(valid, await self.exchange.entry_account_clear(
+                    self.trading_pair, PositionMode.ONEWAY, "CROSS", 5))
+                self.assertEqual(valid, self.trading_pair in self.exchange._leverage_confirmations)
+
+    async def test_entry_snapshot_rejects_market_ids_after_json_float_rounding(self):
+        import aiohttp
+        from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+        from hummingbot.core.api_throttler.data_types import RateLimit
+        from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
+        from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
+
+        url = "https://test.invalid/account"
+        current = {"market_id": 1, "position": "0", "margin_mode": 0,
+                   "initial_margin_fraction": "20.00"}
+        async with aiohttp.ClientSession() as session:
+            assistant = RESTAssistant(RESTConnection(session), AsyncThrottler([
+                RateLimit("snapshot-test", limit=100, time_interval=1)]))
+
+            async def api_get(path_url, **kwargs):
+                if path_url == CONSTANTS.ACCOUNT_ACTIVE_ORDERS_PATH_URL:
+                    return {"code": 200, "orders": []}
+                return await assistant.execute_request(url=url, throttler_limit_id="snapshot-test")
+
+            self.exchange._api_get = AsyncMock(side_effect=api_get)
+            for token, valid in (("2", True), ('"2"', True), ('"2.0"', True),
+                                 ("2.0000000000000001", False), ("1.0000000000000001", False),
+                                 ("2.0", False), ("2e0", False), ('"2_"', False),
+                                 ('"1__2"', False), ('"2.0000000000000001"', False)):
+                with self.subTest(raw_market_id=token), aioresponses() as mocked:
+                    # Keep the literal token until aiohttp decodes the HTTP response.
+                    body = ('{"accounts":[{"index":' + str(self.ACCOUNT_INDEX)
+                            + ',"positions":[' + json.dumps(current)
+                            + ',{"market_id":' + token
+                            + ',"position":"0.4","sign":1,"margin_mode":0,'
+                            + '"initial_margin_fraction":"20.00"}]}]}')
+                    mocked.get(url, status=200, body=body, content_type="application/json")
+                    self.exchange._leverage_confirmations = {self.trading_pair: ("session", 5)}
+                    self.assertEqual(valid, await self.exchange.entry_account_clear(
+                        self.trading_pair, PositionMode.ONEWAY, "CROSS", 5))
+                    self.assertEqual(valid, self.trading_pair in self.exchange._leverage_confirmations)
+
+    async def test_entry_snapshot_propagates_json_decode_error_and_strategy_logs_warning(self):
+        import aiohttp
+        from types import SimpleNamespace
+        from unittest.mock import PropertyMock
+        from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+        from hummingbot.core.api_throttler.data_types import RateLimit
+        from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
+        from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
+        from scripts.xemm_perp_v4.main import XEMMPerpTieredScanner
+
+        url = "https://test.invalid/account"
+        async with aiohttp.ClientSession() as session:
+            assistant = RESTAssistant(RESTConnection(session), AsyncThrottler([
+                RateLimit("snapshot-test", limit=100, time_interval=1)]))
+
+            async def api_get(path_url, **kwargs):
+                if path_url == CONSTANTS.ACCOUNT_ACTIVE_ORDERS_PATH_URL:
+                    return {"code": 200, "orders": []}
+                return await assistant.execute_request(url=url, throttler_limit_id="snapshot-test")
+
+            self.exchange._api_get = AsyncMock(side_effect=api_get)
+            with aioresponses() as mocked:
+                mocked.get(url, status=200, body="{", content_type="application/json", repeat=True)
+                self.exchange._leverage_confirmations = {self.trading_pair: ("session", 5)}
+                with self.assertRaises(json.JSONDecodeError):
+                    await self.exchange.entry_account_clear(self.trading_pair, PositionMode.ONEWAY, "CROSS", 5)
+                self.assertNotIn(self.trading_pair, self.exchange._leverage_confirmations)
+
+                logger = MagicMock()
+                strategy = SimpleNamespace(
+                    config=SimpleNamespace(position_mode=PositionMode.ONEWAY, margin_mode="CROSS", leverage=5),
+                    logger=lambda: logger)
+                self.exchange._leverage_confirmations = {self.trading_pair: ("session", 5)}
+                with patch.object(type(self.exchange), "ready", new_callable=PropertyMock, return_value=True), \
+                        patch.object(type(self.exchange), "private_connection_id",
+                                     new_callable=PropertyMock, return_value="session"):
+                    self.assertFalse(await XEMMPerpTieredScanner._check_entry_accounts(
+                        strategy, self.trading_pair, [("lighter_perpetual", self.exchange)]))
+                self.assertNotIn(self.trading_pair, self.exchange._leverage_confirmations)
+                logger.warning.assert_called_once()
+                self.assertTrue(logger.warning.call_args.kwargs["exc_info"])
+
     async def test_lighter_set_leverage_success(self):
+        self.exchange._api_get = AsyncMock(side_effect=[
+            {"code": 200, "hash": "leverage", "status": 1},
+            {"code": 200, "hash": "leverage", "status": CONSTANTS.TX_STATUS_EXECUTED},
+        ])
         ok, msg = await self.exchange._set_trading_pair_leverage(self.trading_pair, 5)
         self.assertTrue(ok)
         self.exchange._signer_client.update_leverage.assert_awaited_once()
+        self.assertEqual(2, self.exchange._api_get.await_count)
+
+    async def test_update_order_status_when_filled(self):
+        await self._recover_terminal_order("filled", Decimal("1"), TradeType.BUY, delayed=False)
+        await self._recover_terminal_order("filled", Decimal("1"), TradeType.SELL, delayed=False)
+
+    async def test_update_order_status_when_filled_correctly_processed_even_when_trade_fill_update_fails(self):
+        await self._recover_terminal_order("filled", Decimal("1"), TradeType.BUY, delayed=True)
+        await self._recover_terminal_order("canceled", Decimal("0.4"), TradeType.SELL, delayed=True)
+
+    def test_order_trade_requires_a_matching_id_and_no_conflict(self):
+        order = InFlightOrder(
+            client_order_id="555", exchange_order_id="888", trading_pair=self.trading_pair,
+            order_type=OrderType.LIMIT, trade_type=TradeType.BUY, price=Decimal("100"), amount=Decimal("1"),
+            creation_timestamp=0, position=PositionAction.OPEN)
+        trade = self.trade_event_for_full_fill_websocket_update(order)["trades"]["market"][0]
+        for client_id, exchange_id, accepted in (
+            (None, None, False), ("555", None, True), (None, "888", True), ("555", "888", True),
+            ("555", "999", False), ("999", "888", False),
+        ):
+            with self.subTest(client_id=client_id, exchange_id=exchange_id):
+                row = {**trade, "bid_client_id_str": client_id, "bid_id_str": exchange_id}
+                update = self.exchange._trade_update_from_trade(row, order=order, order_index="888")
+                self.assertEqual(accepted, update is not None)
+                if accepted:
+                    self.assertEqual("555", update.client_order_id)
+
+    async def _recover_terminal_order(self, status, filled, side, delayed):
+        client_id = str(555 + len(self.order_filled_logger.event_log))
+        exchange_id = str(888 + len(self.order_filled_logger.event_log))
+        order = InFlightOrder(
+            client_order_id=client_id, exchange_order_id=client_id, trading_pair=self.trading_pair,
+            order_type=OrderType.LIMIT, trade_type=side, price=Decimal("100"), amount=Decimal("1"),
+            creation_timestamp=0, initial_state=OrderState.OPEN, position=PositionAction.OPEN,
+        )
+        self.exchange._order_tracker.start_tracking_order(order)
+        event = self.trade_event_for_full_fill_websocket_update(order)["trades"]["market"][0]
+        key = "bid" if side == TradeType.BUY else "ask"
+        event.pop(f"{key}_client_id_str")
+        event[f"{key}_id_str"] = exchange_id
+        event["size"] = str(filled)
+        event["trade_id"] = exchange_id
+        order_data = {"client_order_id": client_id, "order_index": int(exchange_id), "status": status,
+                      "filled_base_amount": str(filled), "transaction_time": "1640780000000"}
+        if delayed:
+            self.exchange._process_trade_events([event])
+            self.assertEqual(Decimal("0"), order.executed_amount_base)
+            self.exchange._process_order_events([order_data])
+            self.assertEqual(exchange_id, order.exchange_order_id)
+            self.assertFalse(order.is_done)
+        self.exchange._find_order = AsyncMock(return_value=order_data)
+        self.exchange._update_trade_history = AsyncMock()
+        pages = [{"code": 200, "trades": [], "next_cursor": "older"}, {"code": 200, "trades": [event]}]
+        self.exchange._api_get = AsyncMock(side_effect=([IOError("history unavailable")] if delayed else []) + pages)
+        if delayed:
+            await self.exchange._update_order_status()
+            await asyncio.sleep(0)
+            self.assertEqual(OrderState.PARTIALLY_FILLED, order.current_state)
+            self.assertFalse(order.is_done)
+        fills_before = len(self.order_filled_logger.event_log)
+        logger = (self.order_cancelled_logger if status == "canceled" else self.buy_order_completed_logger
+                  if side == TradeType.BUY else self.sell_order_completed_logger)
+        terminal_before = len(logger.event_log)
+        await self.exchange._update_order_status()
+        await asyncio.sleep(0)
+        self.assertEqual(exchange_id, order.exchange_order_id)
+        self.assertEqual(filled, order.executed_amount_base)
+        self.assertTrue(order.is_done)
+        self.assertEqual(terminal_before + 1, len(logger.event_log))
+        self.exchange._process_trade_events([event])
+        self.assertEqual(fills_before + 1, len(self.order_filled_logger.event_log))
+        params = self.exchange._api_get.await_args.kwargs["params"]
+        self.assertEqual(int(exchange_id), params["order_index"])
+        self.assertEqual("older", params["cursor"])
 
     async def test_lighter_set_leverage_no_signer(self):
         self.exchange._signer_client = None
@@ -1267,7 +1519,7 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
             "position": "2",
             "avg_entry_price": "2500",
             "unrealized_pnl": "12.5",
-            "initial_margin_fraction": "0.1",
+            "initial_margin_fraction": "10.00",
         }
         position = self.exchange._parse_position(raw)
         self.assertIsNotNone(position)

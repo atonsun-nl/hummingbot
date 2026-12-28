@@ -19,6 +19,8 @@ class Position(HummingbotBase):
     connector_name = Column(Text, nullable=False)
     side = Column(Text, nullable=False)
     trading_pair = Column(Text, nullable=False)
+    # Bucket tag: "STANDARD" (ordinary), "NET"/"BUY"/"SELL" (XEMM native quote), NULL (legacy pre-migration).
+    xemm_bucket = Column(Text, nullable=True)
     timestamp = Column(BigInteger, nullable=False)
     volume_traded_quote = Column(SqliteDecimal(6), nullable=False)
     amount = Column(SqliteDecimal(6), nullable=False)

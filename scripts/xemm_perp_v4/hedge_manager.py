@@ -5,6 +5,7 @@ Closing completed hedges with LIMIT/MARKET orders, monitoring
 hanging hedges, quarantine management, stale order cancellation.
 """
 
+import asyncio
 import time
 from collections import deque
 from decimal import ROUND_CEILING, Decimal
@@ -12,10 +13,11 @@ from types import MappingProxyType
 from typing import Deque, Dict, List, Optional, Set, Tuple
 
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
+from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.strategy_v2.models.executors import CloseType
 
 from .config import XEMMPerpTieredScannerConfig
-from .execution_math import maker_exit_for_target, round_trip_projection
+from .execution_math import maker_exit_for_target, quote_to_usdt, round_trip_projection, scanner_pair, venue_pair
 from .funding_carry import FundingCarryEngine
 from .spread_engine import SpreadEngine
 
@@ -56,6 +58,11 @@ class HedgeManager:
         self.close_order_index: Dict[str, Dict] = {}   # oid -> {eid, leg, is_maker}
         self.close_fills: Dict[str, Dict] = {}          # eid -> {leg: {base,notional,fee}}
         self.settling: Dict[str, Dict] = {}             # eid -> entry info awaiting flat
+        self._accounting_recorder = None
+        self._accounting_order_cycles = {}
+        self._accounting_write = None
+        self._accounting_write_failed = False
+        self._last_saved_accounting_state = None
         self.stopping = False
         self.entry_halt_reason = ""
         self.pair_reentry_after = {}
@@ -63,6 +70,7 @@ class HedgeManager:
         self._last_snapshot_log = {}
         self._processed_close_fills = set()
         self._estimated_close_fees = {}
+        self._unconverted_close_fees = {}
         self.taker_close_sent: Dict[str, float] = {}    # eid -> ts of last taker mkt close
 
         # --- lead-lag gate: rolling (ts, m_mid, t_mid) history per pair ----------
@@ -83,6 +91,7 @@ class HedgeManager:
         connector = self.connectors.get(cn)
         if connector is None or not hasattr(connector, "account_positions"):
             return Decimal("Infinity")
+        pair = venue_pair(cn, pair)
         total = Decimal("0")
         for pos in connector.account_positions.values():
             if pos.trading_pair != pair:
@@ -107,32 +116,44 @@ class HedgeManager:
         filled = self.close_fills.get(eid, {}).get(leg, {}).get("base", Decimal("0"))
         return max(Decimal("0"), Decimal(str(info.get(leg + "_amount", info["amount"]))) - filled)
 
-    def _projection_fills(self, info: Dict) -> Dict[str, Decimal]:
+    def _quote_rates(self, info):
+        return tuple(quote_to_usdt(info[leg + "_cn"], info["pair"]) for leg in ("maker", "taker"))
+
+    @staticmethod
+    def _entry_fee_usdt(info, quote_rates):
+        if "maker_entry_fee" in info and "taker_entry_fee" in info:
+            return info["maker_entry_fee"] * quote_rates[0] + info["taker_entry_fee"] * quote_rates[1]
+        return Decimal(str(info.get("entry_fee_quote", 0)))
+
+    def _projection_fills(self, info: Dict, quote_rates=None) -> Dict[str, Decimal]:
+        maker_rate, taker_rate = quote_rates if quote_rates is not None else self._quote_rates(info)
         fills = self.close_fills.get(info["eid"], {})
         maker, taker = fills.get("maker", {}), fills.get("taker", {})
         return {
             "maker_closed_base": maker.get("base", Decimal("0")),
             "taker_closed_base": taker.get("base", Decimal("0")),
-            "maker_closed_quote": maker.get("notional", Decimal("0")),
-            "taker_closed_quote": taker.get("notional", Decimal("0")),
-            "paid_close_fees": maker.get("fee", Decimal("0")) + taker.get("fee", Decimal("0")),
+            "maker_closed_quote": maker.get("notional", Decimal("0")) * maker_rate,
+            "taker_closed_quote": taker.get("notional", Decimal("0")) * taker_rate,
+            "paid_close_fees": maker.get("fee", Decimal("0")) * maker_rate + taker.get("fee", Decimal("0")) * taker_rate,
             "maker_amount": info.get("maker_amount", info["amount"]),
             "taker_amount": info.get("taker_amount", info["amount"]),
         }
 
-    def _round_trip_projection(self, info, maker_exit, taker_exit, maker_is_post_only):
+    def _round_trip_projection(self, info, maker_exit, taker_exit, maker_is_post_only, quote_rates=None):
+        quote_rates = self._quote_rates(info) if quote_rates is None else quote_rates
+        maker_rate, taker_rate = quote_rates
         maker_fees, taker_fees = info.get("fee_rates", (
             (self.config.maker_fee_pct, self.config.taker_fee_pct),
             (self.config.maker_fee_pct, self.config.taker_fee_pct)))
         return round_trip_projection(
-            amount=Decimal(str(info["amount"])), maker_entry=Decimal(str(info["maker_entry"])),
-            taker_entry=Decimal(str(info["taker_entry"])), maker_exit=maker_exit,
-            taker_exit=taker_exit, maker_is_long=info["maker_side"] == TradeType.BUY,
-            entry_fee=Decimal(str(info.get("entry_fee_quote", 0))),
+            amount=Decimal(str(info["amount"])), maker_entry=Decimal(str(info["maker_entry"])) * maker_rate,
+            taker_entry=Decimal(str(info["taker_entry"])) * taker_rate, maker_exit=maker_exit * maker_rate,
+            taker_exit=taker_exit * taker_rate, maker_is_long=info["maker_side"] == TradeType.BUY,
+            entry_fee=self._entry_fee_usdt(info, quote_rates),
             maker_exit_cost_rate=(maker_fees[0] if maker_is_post_only else
                                   maker_fees[1] + self.config.slippage_buffer_pct),
             taker_exit_cost_rate=taker_fees[1] + self.config.slippage_buffer_pct,
-            **self._projection_fills(info),
+            **self._projection_fills(info, quote_rates),
         )
 
     def _all_hedges(self):
@@ -175,6 +196,125 @@ class HedgeManager:
             idx["tracked"] = tracked
         return tracked or idx.get("tracked")
 
+    @property
+    def display_name(self):
+        return "xemm_perp_v4_accounting"
+
+    @property
+    def tracking_states(self):
+        pending = {
+            eid: info for eid, info in self._all_hedges().items()
+            if all(self._remaining_leg_size(eid, info, leg) == 0 for leg in ("maker", "taker"))
+            and not self._live_orders(eid)
+        }
+        # JSON strings preserve Decimal precision and the native entry/close amounts.
+        def encode(value):
+            if isinstance(value, Decimal):
+                return {"decimal": str(value)}
+            if isinstance(value, TradeType):
+                return {"trade_type": value.name}
+            raise TypeError(f"Unsupported accounting state {type(value)}")
+
+        import json
+        return {"version": 1, "payload": json.dumps({
+            "pending": pending,
+            "fills": {eid: self.close_fills.get(eid, {}) for eid in pending},
+            "order_cycles": {
+                **{oid: eid for oid, eid in self._accounting_order_cycles.items() if eid in pending},
+                **{oid: idx["eid"] for oid, idx in self.close_order_index.items() if idx["eid"] in pending},
+            },
+            "fill_ids": [list(key) for key in self._processed_close_fills
+                         if self._accounting_cycle_for_order(key[0]) in pending],
+            "pending_fees": [
+                [oid, ref, estimate, self._unconverted_close_fees.get((oid, ref))]
+                for (oid, ref), estimate in self._estimated_close_fees.items()
+                if self._accounting_cycle_for_order(oid) in pending
+            ],
+            "closed_ids": sorted(self.closed_executor_ids),
+            "realized": self.realized_pnl_quote_total,
+            "count": self.realized_hedge_count,
+        }, default=encode)}
+
+    def restore_tracking_states(self, state):
+        import json
+
+        def decode(value):
+            if set(value) == {"decimal"}:
+                return Decimal(value["decimal"])
+            if set(value) == {"trade_type"}:
+                return TradeType[value["trade_type"]]
+            return value
+
+        if state.get("version") != 1:
+            raise ValueError("Unsupported XEMM accounting state")
+        data = json.loads(state["payload"], object_hook=decode)
+        self.closed_executor_ids.update(data["closed_ids"])
+        self.realized_pnl_quote_total = data["realized"]
+        self.realized_hedge_count = data["count"]
+        for eid, info in data["pending"].items():
+            if eid not in self.closed_executor_ids:
+                info["accounting_only"] = True
+                self.settling[eid] = info
+                self.close_fills[eid] = data["fills"][eid]
+        self._accounting_order_cycles.update(data.get("order_cycles", {}))
+        self._processed_close_fills.update(tuple(key) for key in data["fill_ids"])
+        for oid, ref, estimate, details in data.get("pending_fees", []):
+            if self._accounting_order_cycles.get(oid) not in self.settling:
+                continue
+            self._estimated_close_fees[(oid, ref)] = estimate
+            if details is not None:
+                self._unconverted_close_fees[(oid, ref)] = details
+
+    def _accounting_cycle_for_order(self, oid):
+        return self.close_order_index.get(oid, {}).get("eid", self._accounting_order_cycles.get(oid))
+
+    @property
+    def accounting_blocks_entry(self) -> bool:
+        return self._accounting_write_failed or self._accounting_write is not None
+
+    @property
+    def has_unrecoverable_close_fees(self) -> bool:
+        return any(key not in self._unconverted_close_fees for key in self._estimated_close_fees)
+
+    def _finish_accounting_write(self):
+        if self._accounting_write is None:
+            return True
+        future, state, finalization = self._accounting_write
+        if not future.done():
+            return False
+        self._accounting_write = None
+        try:
+            future.result()
+        except Exception:
+            self._accounting_write_failed = True
+            self.logger.exception("[ACCOUNTING] Ledger write failed. Pending cycles retained for retry.")
+        else:
+            self._accounting_write_failed = False
+            self._last_saved_accounting_state = state
+            if finalization is not None:
+                self._apply_finalization(*finalization)
+        return True
+
+    def _queue_accounting_write(self, state, finalization=None):
+        # Only the immutable snapshot crosses to the worker. Apply ledger changes
+        # on the event loop after commit and keep at most one write outstanding.
+        future = asyncio.get_running_loop().run_in_executor(None, self.persist_accounting, state)
+        self._accounting_write = (future, state, finalization)
+
+    async def save_accounting_on_stop(self):
+        if self._accounting_write is not None:
+            await asyncio.gather(asyncio.shield(self._accounting_write[0]), return_exceptions=True)
+            self._finish_accounting_write()
+        state = self.tracking_states
+        await asyncio.to_thread(self.persist_accounting, state)
+        self._accounting_write_failed = False
+
+    def persist_accounting(self, state=None):
+        recorder = self._accounting_recorder
+        if recorder is not None:
+            with recorder._sql_manager.get_new_session() as session, session.begin():
+                recorder.save_market_states(recorder._config_file_path, self, session, tracking_state=state)
+
     def _order_reserved(self, oid, idx) -> Decimal:
         if not idx["terminal"]:
             return max(Decimal("0"), idx["amount"] - idx["filled"])
@@ -186,6 +326,20 @@ class HedgeManager:
         return [(oid, idx) for oid, idx in self.close_order_index.items()
                 if idx["eid"] == eid and (leg is None or idx["leg"] == leg)
                 and (not idx["terminal"] or self._order_reserved(oid, idx) > 0)]
+
+    def _close_validation_context(self, cn, pair):
+        connector = self.connectors[cn]
+        rule = connector.trading_rules.get(venue_pair(cn, pair))
+        supported = getattr(connector, "supported_order_types", None)
+        context = getattr(type(connector), "order_validation_context", None)
+        if context is not None:
+            return context(rule, supported())
+        return (
+            *(getattr(rule, field, None) for field in (
+                "min_order_size", "max_order_size", "min_notional_size",
+                "min_base_amount_increment", "min_price_increment")),
+            tuple(order_type.value for order_type in supported()) if supported else (),
+        )
 
     def _register_close_order(self, oid, eid, leg, is_maker, amount, price, now, reason="EXIT"):
         if not oid:
@@ -203,7 +357,7 @@ class HedgeManager:
             self.pending_close_eids.add(eid)
 
     def record_close_fill(self, order_id, price, amount, trade_type=None, fee_quote=None,
-                          exchange_trade_id=None, timestamp=None, flush=True):
+                          exchange_trade_id=None, timestamp=None, flush=True, trade_fee=None):
         oid = str(order_id)
         idx = self.close_order_index.get(oid)
         if idx is None:
@@ -213,11 +367,15 @@ class HedgeManager:
             raise ValueError("Invalid close fill")
         fill_ref = exchange_trade_id or f"{float(timestamp or 0)}:{p.normalize()}:{quantity.normalize()}"
         key = (oid, str(fill_ref))
+        if (fee_quote is None and trade_fee is not None
+                and (key not in self._processed_close_fills or key in self._estimated_close_fees)):
+            self._unconverted_close_fees[key] = dict(
+                leg=idx["leg"], pair=venue_pair(idx["cn"], idx["pair"]),
+                price=p, amount=quantity, fee=trade_fee.to_json())
         if key in self._processed_close_fills:
             previous = self._estimated_close_fees.get(key)
             if previous is not None and fee_quote is not None:
-                self.close_fills[idx["eid"]][idx["leg"]]["fee"] += Decimal(str(fee_quote)) - previous
-                self._estimated_close_fees.pop(key)
+                self._apply_actual_close_fee(key, idx["leg"], Decimal(str(fee_quote)))
             return
         info = self._all_hedges().get(idx["eid"], {})
         rates = info.get("fee_rates", ((self.config.maker_fee_pct, self.config.taker_fee_pct),) * 2)
@@ -242,16 +400,39 @@ class HedgeManager:
         if flush and not self.stopping and info is not None:
             self._balance_close(idx["eid"], info, float(timestamp or idx["ts"]))
 
+    def _apply_actual_close_fee(self, key, leg, fee):
+        if not fee.is_finite():
+            raise ValueError("Invalid close fee")
+        eid = self._accounting_cycle_for_order(key[0])
+        self.close_fills[eid][leg]["fee"] += fee - self._estimated_close_fees[key]
+        self._estimated_close_fees.pop(key)
+        self._unconverted_close_fees.pop(key, None)
+
+    def _retry_close_fee_conversions(self):
+        for key, details in list(self._unconverted_close_fees.items()):
+            if key not in self._estimated_close_fees:
+                self._unconverted_close_fees.pop(key)
+                continue
+            fee = TradeFeeBase.from_json(details["fee"])
+            try:
+                amount = fee.fee_amount_in_token(
+                    trading_pair=details["pair"], price=details["price"],
+                    order_amount=details["amount"], token=details["pair"].rsplit("-", 1)[-1])
+            except ValueError:
+                continue  # The conversion rate is still unavailable.
+            self._apply_actual_close_fee(key, details["leg"], amount)
+
     def _reconcile_close_orders(self, now):
         for oid, idx in list(self.close_order_index.items()):
             tracked = self._tracked_order(idx, oid)
             if tracked is None:
                 continue  # Unknown is not cancelled, filled, or safe to resubmit.
             for fill in list(getattr(tracked, "order_fills", {}).values()):
-                _, quote = idx["pair"].rsplit("-", 1)
+                pair = venue_pair(idx["cn"], idx["pair"])
+                _, quote = pair.rsplit("-", 1)
                 try:
                     fee = fill.fee.fee_amount_in_token(
-                        trading_pair=idx["pair"], price=fill.fill_price, order_amount=fill.fill_base_amount,
+                        trading_pair=pair, price=fill.fill_price, order_amount=fill.fill_base_amount,
                         token=quote)
                 except Exception:
                     fee = None
@@ -260,13 +441,14 @@ class HedgeManager:
                         idx["fee_warning"] = True
                 self.record_close_fill(oid, fill.fill_price, fill.fill_base_amount,
                                        fee_quote=fee, exchange_trade_id=fill.trade_id,
-                                       timestamp=fill.fill_timestamp, flush=False)
+                                       timestamp=fill.fill_timestamp, flush=False, trade_fee=fill.fee)
             tracker = getattr(self.connectors[idx["cn"]], "_order_tracker", None)
             if tracker is not None and oid in tracker.lost_orders and not idx.get("rest_terminal_confirmed"):
                 idx["status_uncertain"] = True
                 continue
-            if idx.get("failure_pending") and tracker is not None and oid not in tracker.all_fillable_orders:
-                idx["status_uncertain"] = True
+            if idx.get("failure_pending") and not idx.get("rest_terminal_confirmed"):
+                if tracked.is_failure or (tracker is not None and oid not in tracker.all_fillable_orders):
+                    idx["status_uncertain"] = True
             if idx.get("status_uncertain") and not idx.get("rest_terminal_confirmed"):
                 continue  # Dropping a lost record from the native cache is not exchange confirmation.
             if (idx.get("failure_pending") and tracker is not None
@@ -310,16 +492,36 @@ class HedgeManager:
 
     def record_close_complete(self, order_id, now):
         self._reconcile_close_orders(now)
-        if str(order_id) in self.close_order_index:
-            self.close_order_index[str(order_id)]["status_uncertain"] = False
-        self._mark_close_terminal(str(order_id), now)
+        idx = self.close_order_index.get(str(order_id))
+        if idx and not idx.get("failure_pending"):
+            idx["status_uncertain"] = False
+            self._mark_close_terminal(str(order_id), now)
 
-    def record_close_failure(self, order_id, now):
+    def record_close_failure(self, order_id, now, event=None):
         idx = self.close_order_index.get(str(order_id))
         if idx is None:
             return
-        # Reconcile on the next strategy pass, outside the tracker's event callback.
+        tracked = self._tracked_order(idx, str(order_id))
+        if (getattr(event, "failure_stage", None) == "validation" and tracked is not None
+                and tracked.executed_amount_base == 0 and not tracked.order_fills):
+            idx["rest_terminal_confirmed"] = True
+            idx["status_uncertain"] = False
+            info = self._all_hedges().get(idx["eid"])
+            if info is not None:
+                context = getattr(event, "validation_context", None)
+                if context is None:
+                    context = self._close_validation_context(idx["cn"], idx["pair"])
+                info.setdefault("invalid_closes", {})[idx["leg"]] = (
+                    idx["amount"], idx["price"], idx["is_maker"], context)
+                self.logger.error(f"[CLOSE-INVALID] {idx['pair']} {idx['leg']} rejected before submission; "
+                                  "native residual retained, unchanged retries blocked")
+            self._mark_close_terminal(str(order_id), now)
+            return
+        # Bookkeeping and finality are reconciled outside the tracker callback.
         idx["failure_pending"] = True
+        if not idx.get("rest_terminal_confirmed"):
+            idx["status_uncertain"] = True
+        self._tracked_order(idx, str(order_id))
         self.logger.warning(f"[CLOSE-FAIL] {idx['pair']} {idx['leg']} awaiting native classification")
 
     def _closed_amounts(self, eid):
@@ -328,9 +530,10 @@ class HedgeManager:
 
     def record_close_cancel(self, order_id, now):
         self._reconcile_close_orders(now)
-        if str(order_id) in self.close_order_index:
-            self.close_order_index[str(order_id)]["status_uncertain"] = False
-        self._mark_close_terminal(str(order_id), now, retry=True)
+        idx = self.close_order_index.get(str(order_id))
+        if idx and not idx.get("failure_pending"):
+            idx["status_uncertain"] = False
+            self._mark_close_terminal(str(order_id), now, retry=True)
 
     def _reference_price(self, info, leg):
         _, _, maker_type, taker_type = self._position_layout(info)
@@ -338,7 +541,7 @@ class HedgeManager:
         side = maker_type if leg == "maker" else taker_type
         try:
             price = Decimal(str(self.mdp.get_price_by_type(
-                cn, info["pair"], PriceType.BestAsk if side == TradeType.BUY else PriceType.BestBid)))
+                cn, venue_pair(cn, info["pair"]), PriceType.BestAsk if side == TradeType.BUY else PriceType.BestBid)))
             if price.is_finite() and price > 0:
                 return price
         except Exception:
@@ -349,15 +552,22 @@ class HedgeManager:
     def _send_close(self, eid, info, leg, amount, now, price=None, reason="EXIT"):
         if info.get("reconciliation_required"):
             return None
-        reserved = sum((self._order_reserved(oid, idx) for oid, idx in self._live_orders(eid, leg)), Decimal("0"))
+        live = self._live_orders(eid, leg)
+        if any(idx.get("status_uncertain") and not idx.get("rest_terminal_confirmed") for _, idx in live):
+            return None
+        reserved = sum((self._order_reserved(oid, idx) for oid, idx in live), Decimal("0"))
         amount = min(amount, self._remaining_leg_size(eid, info, leg)) - reserved
         if amount <= 0:
             return None
         cn = info["maker_cn"] if leg == "maker" else info["taker_cn"]
         connector = self.connectors[cn]
-        quantized = connector.quantize_order_amount(info["pair"], amount)
-        rule = connector.trading_rules.get(info["pair"])
-        if quantized <= 0 or quantized > amount or (rule and quantized < rule.min_order_size):
+        native_pair = venue_pair(cn, info["pair"])
+        quantized = connector.quantize_order_amount(native_pair, amount)
+        rule = connector.trading_rules.get(native_pair)
+        reference = price if price is not None else self._reference_price(info, leg)
+        if (quantized <= 0 or quantized > amount or rule and (
+                quantized < rule.min_order_size
+                or quantized * reference < getattr(rule, "min_notional_size", Decimal("0")))):
             if not info.get("dust"):
                 self.logger.warning(f"[CLOSE-DUST] {info['pair']} {leg} residual={amount}; retained for reconciliation")
             info["dust"] = True
@@ -366,9 +576,11 @@ class HedgeManager:
         _, _, maker_type, taker_type = self._position_layout(info)
         side = maker_type if leg == "maker" else taker_type
         post_only = price is not None
-        reference = price if post_only else self._reference_price(info, leg)
+        signature = (quantized, reference, post_only, self._close_validation_context(cn, info["pair"]))
+        if info.get("invalid_closes", {}).get(leg) == signature:
+            return None
         oid = (connector.buy if side == TradeType.BUY else connector.sell)(
-            info["pair"], quantized, price=reference,
+            native_pair, quantized, price=reference,
             order_type=OrderType.LIMIT_MAKER if post_only else OrderType.MARKET,
             position_action=PositionAction.CLOSE)
         self._register_close_order(oid, eid, leg, post_only, quantized, reference, now, reason)
@@ -401,18 +613,38 @@ class HedgeManager:
             info["settle_ts"] = now
             self.settling[eid] = info
 
-    def _try_settle(self, now):
+    def _try_settle(self, now, *, background=False):
         self._reconcile_close_orders(now)
+        self._retry_close_fee_conversions()
+        can_write = self._finish_accounting_write()
+        defer_write = background and self._accounting_recorder is not None
         for eid, info in list(self._all_hedges().items()):
             complete = all(self._remaining_leg_size(eid, info, leg) == 0 for leg in ("maker", "taker"))
-            unresolved_fees = any(self.close_order_index.get(oid, {}).get("eid") == eid
+            unresolved_fees = any(self._accounting_cycle_for_order(oid) == eid
                                   for oid, _ in self._estimated_close_fees)
             if complete and not self._live_orders(eid) and not info.get("reconciliation_required") and not unresolved_fees:
-                if any(self._get_pos_size(info[leg + "_cn"], info["pair"]) != 0 for leg in ("maker", "taker")):
+                if not self.stopping and not info.get("accounting_only") and any(
+                    self._get_pos_size(info[leg + "_cn"], info["pair"]) != 0 for leg in ("maker", "taker")
+                ):
                     self._move_to_settling(eid, now)
                     continue
-                info["finalized_ts"] = now
-                self._finalize_realized(eid, info)
+                if not can_write:
+                    continue
+                info.setdefault("finalized_ts", now)
+                try:
+                    quote_rates = self._quote_rates(info)
+                except ValueError:
+                    self._move_to_settling(eid, now)
+                    if not defer_write:
+                        self.persist_accounting()
+                    continue
+                if defer_write:
+                    result = self._round_trip_projection(info, Decimal("0"), Decimal("0"), False, quote_rates)
+                    self._queue_accounting_write(
+                        self._finalized_accounting_state(eid, result["net"]), (eid, info, result, quote_rates))
+                    can_write = False
+                else:
+                    self._finalize_realized(eid, info, quote_rates=quote_rates)
             elif now - info.get("settle_ts", info["created"]) > 2 * self.config.max_holding_time + 60:
                 # Never synthesize fills or resend an order whose status is unknown.
                 if any(now - idx["ts"] > 2 * self.config.max_holding_time + 60
@@ -424,9 +656,33 @@ class HedgeManager:
                             idx["status_uncertain"] = True
                     info["reconciliation_required"] = True
                     self.quarantined_pairs.setdefault(info["pair"], now)
+        if defer_write and can_write:
+            state = self.tracking_states
+            if self._last_saved_accounting_state != state and (self.settling or self._estimated_close_fees):
+                self._queue_accounting_write(state)
 
-    def _finalize_realized(self, eid, info, fallback=False):
-        result = self._round_trip_projection(info, Decimal("0"), Decimal("0"), False)
+    def _finalize_realized(self, eid, info, fallback=False, quote_rates=None):
+        result = self._round_trip_projection(info, Decimal("0"), Decimal("0"), False, quote_rates)
+        self.persist_accounting(self._finalized_accounting_state(eid, result["net"]))
+        self._apply_finalization(eid, info, result, quote_rates)
+
+    def _finalized_accounting_state(self, eid, net):
+        # Commit the final ledger before releasing its in-memory fills and pending cycle.
+        # A failed write leaves the cycle available for the next settlement attempt.
+        import json
+        state = self.tracking_states
+        ledger = json.loads(state["payload"])
+        ledger["realized"] = {"decimal": str(self.realized_pnl_quote_total + net)}
+        ledger["count"] = self.realized_hedge_count + 1
+        ledger["closed_ids"] = sorted(self.closed_executor_ids | {eid})
+        ledger["pending"].pop(eid, None)
+        ledger["fills"].pop(eid, None)
+        settled_orders = {oid for oid, cycle in ledger["order_cycles"].items() if cycle == eid}
+        ledger["order_cycles"] = {oid: cycle for oid, cycle in ledger["order_cycles"].items() if cycle != eid}
+        ledger["fill_ids"] = [key for key in ledger["fill_ids"] if key[0] not in settled_orders]
+        return {"version": state["version"], "payload": json.dumps(ledger)}
+
+    def _apply_finalization(self, eid, info, result, quote_rates):
         self.realized_pnl_quote_total += result["net"]
         if self.config.max_cycle_loss_quote > 0 and result["net"] <= -self.config.max_cycle_loss_quote:
             self.entry_halt_reason = "cycle_loss_budget"
@@ -435,15 +691,18 @@ class HedgeManager:
         self.exit_snapshots.pop(eid, None)
         self._last_snapshot_log.pop(eid, None)
         self.logger.info(f"[REALIZED] {info['pair']} eid={eid[:8]} net={result['net']:+.8f} USDT "
-                         f"reason={info.get('exit_reason', 'PROFIT_LIMIT')} [fills, fees incl.]")
+                         f"reason={info.get('exit_reason', 'PROFIT_LIMIT')} "
+                         f"quote_to_usdt={quote_rates} [fills, fees incl.]")
         self.completed_hedges.pop(eid, None)
         self.settling.pop(eid, None)
         self.closed_executor_ids.add(eid)
         self.pending_close_eids.discard(eid)
         self.close_fail_counts.pop(eid, None)
-        order_ids = {oid for oid, idx in self.close_order_index.items() if idx["eid"] == eid}
+        order_ids = ({oid for oid, idx in self.close_order_index.items() if idx["eid"] == eid}
+                     | {oid for oid, cycle in self._accounting_order_cycles.items() if cycle == eid})
         for oid in order_ids:
-            self.close_order_index.pop(oid)
+            self._accounting_order_cycles.pop(oid, None)
+            self.close_order_index.pop(oid, None)
             self.pending_close_orders.pop(oid, None)
         self._processed_close_fills.difference_update(
             {key for key in self._processed_close_fills if key[0] in order_ids})
@@ -460,7 +719,8 @@ class HedgeManager:
             raise ValueError("Connector not ready")
         _, _, maker_type, taker_type = self._position_layout(info)
         side = maker_type if leg == "maker" else taker_type
-        result = self.mdp.get_order_book(cn, info["pair"]).get_vwap_for_volume(side == TradeType.BUY, float(amount))
+        result = self.mdp.get_order_book(cn, venue_pair(cn, info["pair"])).get_vwap_for_volume(
+            side == TradeType.BUY, float(amount))
         price = Decimal(str(result.result_price))
         if not price.is_finite() or price <= 0 or Decimal(str(result.result_volume)) < amount:
             raise ValueError("Insufficient close depth")
@@ -496,9 +756,11 @@ class HedgeManager:
                    for oid, _ in self._estimated_close_fees):
                 raise ValueError("ACTUAL_FILL_FEES_PENDING")
             info["fee_rates"] = rates
+            quote_rates = self._quote_rates(info)
             maker_px, taker_px = self._depth_price(info, "maker"), self._depth_price(info, "taker")
+            maker_usdt, taker_usdt = maker_px * quote_rates[0], taker_px * quote_rates[1]
             target_pct, guarded = self._exit_target(info, now)
-            basis = info["amount"] * info["maker_entry"]
+            basis = info["amount"] * info["maker_entry"] * quote_rates[0]
             goal = max(self.config.min_close_profit_quote, target_pct * basis)
             snapshot.update(valid=True, maker_price=maker_px, taker_price=taker_px,
                             maker_remaining=self._remaining_leg_size(info["eid"], info, "maker"),
@@ -506,14 +768,14 @@ class HedgeManager:
                             reserved=tuple(sum((self._order_reserved(oid, idx)
                                                for oid, idx in self._live_orders(info["eid"], leg)), Decimal("0"))
                                            for leg in ("maker", "taker")),
-                            fee_rates=rates, goal=goal, target_pct=goal / basis, guarded=guarded,
-                            paid_close_fees=self._projection_fills(info)["paid_close_fees"],
-                            projected_close_fees=(self._remaining_leg_size(info["eid"], info, "maker") * maker_px * rates[0][1]
-                                                  + self._remaining_leg_size(info["eid"], info, "taker") * taker_px * rates[1][1]),
+                            fee_rates=rates, quote_rates=quote_rates, goal=goal, target_pct=goal / basis, guarded=guarded,
+                            paid_close_fees=self._projection_fills(info, quote_rates)["paid_close_fees"],
+                            projected_close_fees=(self._remaining_leg_size(info["eid"], info, "maker") * maker_usdt * rates[0][1]
+                                                  + self._remaining_leg_size(info["eid"], info, "taker") * taker_usdt * rates[1][1]),
                             close_slippage_reserve=self.config.slippage_buffer_pct * (
-                                self._remaining_leg_size(info["eid"], info, "maker") * maker_px
-                                + self._remaining_leg_size(info["eid"], info, "taker") * taker_px),
-                            market=self._round_trip_projection(info, maker_px, taker_px, False))
+                                self._remaining_leg_size(info["eid"], info, "maker") * maker_usdt
+                                + self._remaining_leg_size(info["eid"], info, "taker") * taker_usdt),
+                            market=self._round_trip_projection(info, maker_px, taker_px, False, quote_rates))
         except Exception as exc:
             snapshot["reason"] = str(exc)
         if "market" in snapshot:
@@ -539,8 +801,8 @@ class HedgeManager:
         }
         for pair, maker_cn, taker_cn in keys:
             try:
-                m_mid = self.mdp.get_price_by_type(maker_cn, pair, PriceType.MidPrice)
-                t_mid = self.mdp.get_price_by_type(taker_cn, pair, PriceType.MidPrice)
+                m_mid = self.mdp.get_price_by_type(maker_cn, venue_pair(maker_cn, pair), PriceType.MidPrice)
+                t_mid = self.mdp.get_price_by_type(taker_cn, venue_pair(taker_cn, pair), PriceType.MidPrice)
             except Exception:
                 continue
             if m_mid is None or t_mid is None or m_mid <= 0 or t_mid <= 0:
@@ -614,14 +876,15 @@ class HedgeManager:
             taker_avg = Decimal(str(ci.get("taker_avg_fill_price", 0) or 0))
             if (maker_amount > 0 and (not maker_avg.is_finite() or maker_avg <= 0)
                     or taker_amount > 0 and (not taker_avg.is_finite() or taker_avg <= 0)):
-                self.quarantined_pairs.setdefault(e.config.buying_market.trading_pair, now)
+                market = e.config.buying_market
+                self.quarantined_pairs.setdefault(scanner_pair(market.connector_name, market.trading_pair), now)
                 self.logger.error(f"[CLOSE-RECONCILE] eid={eid[:8]} missing actual entry fill prices")
                 continue
             maker_avg = maker_avg if maker_amount > 0 else taker_avg
             taker_avg = taker_avg if taker_amount > 0 else maker_avg
 
-            pair = e.config.buying_market.trading_pair
             buy_cn = e.config.buying_market.connector_name
+            pair = scanner_pair(buy_cn, e.config.buying_market.trading_pair)
             sell_cn = e.config.selling_market.connector_name
             maker_side = e.config.maker_side
             maker_cn = str(ci.get("maker_connector") or (
@@ -652,6 +915,9 @@ class HedgeManager:
                 "short_cn": short_cn, "short_entry": short_entry,
                 "requeue_count": 0,
             }
+            if "maker_entry_fee" in ci and "taker_entry_fee" in ci:
+                info.update(maker_entry_fee=Decimal(str(ci["maker_entry_fee"])),
+                            taker_entry_fee=Decimal(str(ci["taker_entry_fee"])))
             if e.is_done:
                 existing = self._all_hedges().get(eid)
                 if existing is not None:
@@ -694,7 +960,8 @@ class HedgeManager:
         if idx.get("cancel_requested"):
             return
         try:
-            self.connectors[idx["cn"]].cancel(idx["pair"], oid)
+            cn = idx["cn"]
+            self.connectors[cn].cancel(venue_pair(cn, idx["pair"]), oid)
             idx["cancel_requested"] = True
         except Exception:
             self.logger.exception(f"[CLOSE-CANCEL] {idx['pair']} cancellation request failed")
@@ -702,7 +969,7 @@ class HedgeManager:
     def close_hedges_by_executable_pnl(self, executors, now, tick_shift=1):
         self.register_completed_hedges(executors, now)
         self.monitor_active_entry_risk(now)
-        self._try_settle(now)
+        self._try_settle(now, background=True)
         for eid, info in list(self._all_hedges().items()):
             if self.stopping:
                 continue
@@ -728,22 +995,21 @@ class HedgeManager:
                 continue
             live_maker = [(oid, idx) for oid, idx in self._live_orders(eid, "maker") if idx["is_maker"]]
             snapshot = self._exit_snapshot(info, now)
-            if not snapshot["valid"]:
+            held = now - info["created"]
+            force = (self.config.force_market_close_on_timeout and held >= self.config.max_holding_time
+                     or self.config.market_close_on_requeue_exhaustion
+                     and info["requeue_count"] >= self.config.max_close_requeue_attempts)
+            if not snapshot["valid"] and not force:
                 for oid, idx in live_maker:
                     self._cancel_close(oid, idx)
                 continue
-            target, guarded = snapshot["target_pct"], snapshot["guarded"]
-            taker_exit, market = snapshot["taker_price"], snapshot["market"]
+            market = snapshot.get("market")
             loss_quote = self.config.max_cycle_loss_quote
             loss_pct = self.config.max_close_loss_pct
-            held = now - info["created"]
-            force = (
+            force = force or (snapshot["valid"] and (
                 loss_quote > 0 and market["net"] <= -loss_quote
-                or loss_pct > 0 and market["net_pct"] <= -loss_pct
-                or self.config.force_market_close_on_timeout and held >= self.config.max_holding_time
-                or self.config.market_close_on_requeue_exhaustion
-                and info["requeue_count"] >= self.config.max_close_requeue_attempts)
-            profitable = (self.config.profit_market_close_enabled and not guarded
+                or loss_pct > 0 and market["net_pct"] <= -loss_pct))
+            profitable = (snapshot["valid"] and self.config.profit_market_close_enabled and not snapshot["guarded"]
                           and held >= self.config.min_holding_time and market["net"] >= snapshot["goal"])
             if force or profitable:
                 info["market_exit_intent"] = "LOSS_BUDGET" if force else "PROFIT_MARKET"
@@ -769,6 +1035,8 @@ class HedgeManager:
                     self._move_to_settling(eid, now)
                 continue
             info.pop("market_exit_intent", None)
+            target, guarded = snapshot["target_pct"], snapshot["guarded"]
+            taker_exit = snapshot["taker_price"]
             for oid, idx in live_maker:
                 projected = self._round_trip_projection(info, idx["price"], taker_exit, True)
                 if guarded or projected["net"] < snapshot["goal"]:
@@ -782,32 +1050,37 @@ class HedgeManager:
                                                         info["maker_cn"], info["taker_cn"]):
                     continue
                 cn, pair = info["maker_cn"], info["pair"]
+                native_pair = venue_pair(cn, pair)
+                quote_rates = snapshot["quote_rates"]
+                maker_rate, taker_rate = quote_rates
                 is_long = info["maker_side"] == TradeType.BUY
-                touch = Decimal(str(self.mdp.get_price_by_type(cn, pair, PriceType.BestAsk if is_long else PriceType.BestBid)))
+                touch = Decimal(str(self.mdp.get_price_by_type(
+                    cn, native_pair, PriceType.BestAsk if is_long else PriceType.BestBid)))
                 if not touch.is_finite() or touch <= 0:
                     continue
-                if self._round_trip_projection(info, touch, taker_exit, True)["net_pct"] < target:
+                if self._round_trip_projection(info, touch, taker_exit, True, quote_rates)["net_pct"] < target:
                     continue
                 required = maker_exit_for_target(
-                    amount=info["amount"], maker_entry=info["maker_entry"], taker_entry=info["taker_entry"],
-                    taker_exit=taker_exit, maker_is_long=is_long, entry_fee=info["entry_fee_quote"],
+                    amount=info["amount"], maker_entry=info["maker_entry"] * maker_rate,
+                    taker_entry=info["taker_entry"] * taker_rate, taker_exit=taker_exit * taker_rate,
+                    maker_is_long=is_long, entry_fee=self._entry_fee_usdt(info, quote_rates),
                     maker_exit_fee_rate=snapshot["fee_rates"][0][0],
                     taker_exit_cost_rate=snapshot["fee_rates"][1][1] + self.config.slippage_buffer_pct,
-                    target_net_pct=target, **self._projection_fills(info))
+                    target_net_pct=target, **self._projection_fills(info, quote_rates)) / maker_rate
                 side = TradeType.SELL if is_long else TradeType.BUY
                 price = self.spread_engine.tick_adjusted_price(cn, pair, required, side,
                                                                connectors=self.connectors, ticks=tick_shift)
                 price = max(price, touch) if is_long else min(price, touch)
                 connector = self.connectors[cn]
-                quantum = connector.get_order_price_quantum(pair, price)
+                quantum = connector.get_order_price_quantum(native_pair, price)
                 if is_long:
                     price = (price / quantum).to_integral_value(rounding=ROUND_CEILING) * quantum
                 else:
-                    price = connector.quantize_order_price(pair, price)
-                if self._round_trip_projection(info, price, taker_exit, True)["net_pct"] < target:
+                    price = connector.quantize_order_price(native_pair, price)
+                if self._round_trip_projection(info, price, taker_exit, True, quote_rates)["net_pct"] < target:
                     continue
                 limit_snapshot = dict(snapshot, limit_price=price, limit=MappingProxyType(
-                    self._round_trip_projection(info, price, taker_exit, True)))
+                    self._round_trip_projection(info, price, taker_exit, True, quote_rates)))
                 self.exit_snapshots[eid] = MappingProxyType(limit_snapshot)
                 self._send_close(eid, info, "maker", maker_left, now, price=price, reason="PROFIT_LIMIT")
             except Exception:
@@ -822,7 +1095,7 @@ class HedgeManager:
 
     def force_close_all(self, now):
         self.stopping = True
-        self._try_settle(now)
+        self._try_settle(now, background=True)
         for eid, info in list(self._all_hedges().items()):
             for leg in ("maker", "taker"):
                 if not self._live_orders(eid, leg):
@@ -848,7 +1121,8 @@ class HedgeManager:
                 self.executor_shutting_down_since[e.id] = now
                 continue
             elapsed = now - since
-            pair = e.config.buying_market.trading_pair
+            market = e.config.buying_market
+            pair = scanner_pair(market.connector_name, market.trading_pair)
             side = e.config.maker_side.name
             filled = self._filled_notional(e)
 
@@ -906,8 +1180,10 @@ class HedgeManager:
 
     @staticmethod
     def filled_notional(e) -> Decimal:
-        v = getattr(e, "filled_amount_quote", None) or Decimal("0")
-        return v if v > 0 else Decimal("0")
+        info = getattr(e, "custom_info", None) or {}
+        v = info.get("maker_filled_notional_usdt", getattr(e, "filled_amount_quote", None)) or Decimal("0")
+        v = Decimal(str(v))
+        return v if v.is_finite() and v > 0 else Decimal("0")
 
     # alias for backward compat within this class
     def _filled_notional(self, e) -> Decimal:

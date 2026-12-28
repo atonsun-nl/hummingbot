@@ -164,20 +164,26 @@ def extract_account_snapshot(
 
 
 def own_trade_details(trade: Dict[str, Any], account_index: int) -> Optional[Tuple[TradeType, str, str, bool]]:
+    def order_id(field: str) -> str:
+        value = trade.get(f"{field}_str")
+        if value is None or value == "":
+            value = trade.get(field)
+        return "" if value is None else str(value)
+
     ask_account_id = int(trade.get("ask_account_id", -1))
     bid_account_id = int(trade.get("bid_account_id", -1))
     if ask_account_id == account_index:
         return (
             TradeType.SELL,
-            str(trade.get("ask_client_id_str", trade.get("ask_client_id", ""))),
-            str(trade.get("ask_id_str", trade.get("ask_id", ""))),
+            order_id("ask_client_id"),
+            order_id("ask_id"),
             bool(trade.get("is_maker_ask", False)),
         )
     if bid_account_id == account_index:
         return (
             TradeType.BUY,
-            str(trade.get("bid_client_id_str", trade.get("bid_client_id", ""))),
-            str(trade.get("bid_id_str", trade.get("bid_id", ""))),
+            order_id("bid_client_id"),
+            order_id("bid_id"),
             not bool(trade.get("is_maker_ask", False)),
         )
     return None

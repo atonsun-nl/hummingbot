@@ -37,6 +37,9 @@ SERVER_TIME_PATH_URL = "v1/time"
 ORDER_URL = "v1/order"
 USER_COMMISSION_RATE_URL = "v1/commissionRate"
 CANCEL_ALL_OPEN_ORDERS_URL = "v1/allOpenOrders"
+OPEN_ORDERS_URL = "v1/openOrders"
+OPEN_ALGO_ORDERS_URL = "v1/openAlgoOrders"
+SYMBOL_CONFIG_URL = "v1/symbolConfig"
 ACCOUNT_TRADE_LIST_URL = "v1/userTrades"
 SET_LEVERAGE_URL = "v1/leverage"
 GET_INCOME_HISTORY_URL = "v1/income"
@@ -126,6 +129,12 @@ RATE_LIMITS = [
     # Cancel Order (DELETE /fapi/v1/order): weight 1 on IP, does not consume the order-count pools.
     RateLimit(limit_id=DELETE_ORDER_LIMIT_ID, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
               linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, weight=1)]),
+    RateLimit(limit_id=OPEN_ORDERS_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, weight=1)]),
+    RateLimit(limit_id=OPEN_ALGO_ORDERS_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, weight=1)]),
+    RateLimit(limit_id=SYMBOL_CONFIG_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, weight=5)]),
     RateLimit(limit_id=CANCEL_ALL_OPEN_ORDERS_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
               linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, weight=1)]),
     RateLimit(limit_id=ACCOUNT_TRADE_LIST_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,

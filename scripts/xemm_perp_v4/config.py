@@ -66,7 +66,7 @@ class XEMMPerpTieredScannerConfig(StrategyV2ConfigBase):
     auto_discover_pairs: bool = Field(
         default=True,
         client_data=ClientFieldData(
-            prompt=lambda e: "Auto-discover USDT perps from both exchanges (True/False): ",
+            prompt=lambda e: "Auto-discover common perps across both exchanges (True/False): ",
             prompt_on_new=True,
         ))
     volume_filter_top_percentile: Decimal = Field(
@@ -114,13 +114,13 @@ class XEMMPerpTieredScannerConfig(StrategyV2ConfigBase):
     position_mode: PositionMode = Field(
         default=PositionMode.HEDGE,
         client_data=ClientFieldData(
-            prompt=lambda e: "Position mode (HEDGE/ONEWAY). HEDGE recommended: ",
+            prompt=lambda e: "Position mode (HEDGE/ONEWAY). Use ONEWAY with Lighter: ",
             prompt_on_new=True,
         ))
     margin_mode: str = Field(
         default="CROSS",
         client_data=ClientFieldData(
-            prompt=lambda e: "Margin mode (CROSS/ISOLATED). CROSS recommended for XEMM: ",
+            prompt=lambda e: "Margin mode (CROSS/ISOLATED). Use CROSS with Lighter: ",
             prompt_on_new=True,
         ))
     total_amount_quote: Decimal = Field(
@@ -315,9 +315,13 @@ class XEMMPerpTieredScannerConfig(StrategyV2ConfigBase):
     flatten_on_stop: bool = Field(
         default=True,
         client_data=ClientFieldData(
-            prompt=lambda e: "Force-close all positions with MARKET orders on stop (False = keep hedged positions): ",
+            prompt=lambda e: "Close strategy positions with MARKET orders on stop: ",
             prompt_on_new=False,
         ))
+    flatten_external_positions_on_stop: bool = Field(
+        default=False,
+        description="Also cancel external orders and close external positions. Use only on a dedicated account.",
+    )
     # --- lead-lag gate on the close limit (see xemm-perp-bitget-binance-exit memory) -
     # Only POST the maker profit-limit when the lagging maker venue is mid-catch-up to
     # the leading taker venue, so the limit fills while the hedge sits still (non-

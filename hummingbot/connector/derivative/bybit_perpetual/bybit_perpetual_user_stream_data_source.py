@@ -28,6 +28,8 @@ class BybitPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
         self._api_factory = api_factory
         self._auth = auth
         self._ws_assistants: List[WSAssistant] = []
+        self._authenticated = False
+        self._pending_subscriptions = set()
 
     @property
     def last_recv_time(self) -> float:
@@ -64,13 +66,19 @@ class BybitPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                         await asyncio.wait_for(
                             self._process_ws_messages(ws=ws, output=output), timeout=seconds_until_next_ping)
                     except asyncio.TimeoutError:
+                        if self.connection_id is None:
+                            raise IOError("Bybit private subscriptions were not confirmed in time")
                         await self._ping_server(ws)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 self.logger().exception("Unexpected error while listening to user stream. Retrying after 5 seconds...")
             finally:
-                # Make sure no background task is leaked.
+                self.connection_id = None
+                self._authenticated = False
+                self._pending_subscriptions.clear()
+                if ws in self._ws_assistants:
+                    self._ws_assistants.remove(ws)
                 ws and await ws.disconnect()
                 await self._sleep(5)
 
@@ -90,23 +98,34 @@ class BybitPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
         :param ws: the websocket assistant used to connect to the exchange
         """
         try:
+            self.connection_id = None
+            self._pending_subscriptions = {
+                CONSTANTS.WS_SUBSCRIPTION_ORDERS_ENDPOINT_NAME,
+                CONSTANTS.WS_SUBSCRIPTION_POSITIONS_ENDPOINT_NAME,
+                CONSTANTS.WS_SUBSCRIPTION_EXECUTIONS_ENDPOINT_NAME,
+                CONSTANTS.WS_SUBSCRIPTION_WALLET_ENDPOINT_NAME,
+            }
             payload = {
                 "op": "subscribe",
+                "req_id": CONSTANTS.WS_SUBSCRIPTION_ORDERS_ENDPOINT_NAME,
                 "args": [f"{CONSTANTS.WS_SUBSCRIPTION_ORDERS_ENDPOINT_NAME}"],
             }
             subscribe_orders_request = WSJSONRequest(payload)
             payload = {
                 "op": "subscribe",
+                "req_id": CONSTANTS.WS_SUBSCRIPTION_POSITIONS_ENDPOINT_NAME,
                 "args": [f"{CONSTANTS.WS_SUBSCRIPTION_POSITIONS_ENDPOINT_NAME}"],
             }
             subscribe_positions_request = WSJSONRequest(payload)
             payload = {
                 "op": "subscribe",
+                "req_id": CONSTANTS.WS_SUBSCRIPTION_EXECUTIONS_ENDPOINT_NAME,
                 "args": [f"{CONSTANTS.WS_SUBSCRIPTION_EXECUTIONS_ENDPOINT_NAME}"],
             }
             subscribe_executions_request = WSJSONRequest(payload)
             payload = {
                 "op": "subscribe",
+                "req_id": CONSTANTS.WS_SUBSCRIPTION_WALLET_ENDPOINT_NAME,
                 "args": [f"{CONSTANTS.WS_SUBSCRIPTION_WALLET_ENDPOINT_NAME}"],
             }
             subscribe_wallet_request = WSJSONRequest(payload)
@@ -144,10 +163,12 @@ class BybitPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
                     await self._process_ws_auth_msg(data)
                 elif data.get("op") == "subscribe":
                     if data.get("success") is False:
-                        self.logger().error(
-                            "Unexpected error occurred subscribing to private channels...",
-                            exc_info=True
-                        )
+                        self.connection_id = None
+                        raise IOError("Bybit private subscription rejected")
+                    if data.get("success") is True:
+                        self._pending_subscriptions.discard(data.get("req_id"))
+                if self._authenticated and not self._pending_subscriptions and self.connection_id is None:
+                    self.connection_id = object()
                 continue
             topic = data.get("topic")
             channel = ""
@@ -166,10 +187,13 @@ class BybitPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
 
     async def _process_ws_auth_msg(self, data: dict):
         if not data.get("success"):
+            self.connection_id = None
+            self._authenticated = False
             error_msg = f"Private channel authentication failed - {data['ret_msg']}"
             self.logger().error(error_msg)
             raise IOError(error_msg)
         else:
+            self._authenticated = True
             self.logger().info("Private channel authentication success.")
 
     async def _get_ws_assistant(self) -> WSAssistant:
@@ -178,6 +202,8 @@ class BybitPerpetualUserStreamDataSource(UserStreamTrackerDataSource):
         return self._ws_assistant
 
     async def _connected_websocket_assistant(self, domain: str = CONSTANTS.DEFAULT_DOMAIN) -> WSAssistant:
+        self.connection_id = None
+        self._authenticated = False
         ws: WSAssistant = await self._get_ws_assistant()
         await ws.connect(
             ws_url=CONSTANTS.WSS_LINEAR_PRIVATE_URLS[domain],

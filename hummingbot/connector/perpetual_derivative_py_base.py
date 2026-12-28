@@ -144,6 +144,16 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
     def get_leverage(self, trading_pair: str) -> int:
         return self._perpetual_trading.get_leverage(trading_pair)
 
+    @property
+    def private_connection_id(self):
+        source = getattr(getattr(self, "_user_stream_tracker", None), "data_source", None)
+        return getattr(source, "connection_id", None)
+
+    def is_leverage_confirmed(self, trading_pair: str, leverage: int) -> bool:
+        session = self.private_connection_id
+        return session is not None and getattr(self, "_leverage_confirmations", {}).get(trading_pair) == (
+            session, leverage)
+
     def set_leverage(self, trading_pair: str, leverage: int = 1):
         safe_ensure_future(self._execute_set_leverage(trading_pair, leverage))
 
@@ -379,9 +389,15 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
             )
 
     async def _execute_set_leverage(self, trading_pair: str, leverage: int):
+        session = self.private_connection_id
+        if not hasattr(self, "_leverage_confirmations"):
+            self._leverage_confirmations = {}
+        self._leverage_confirmations.pop(trading_pair, None)
         success, msg = await self._set_trading_pair_leverage(trading_pair, leverage)
         if success:
             self._perpetual_trading.set_leverage(trading_pair, leverage)
+            if session is not None and session is self.private_connection_id:
+                self._leverage_confirmations[trading_pair] = (session, leverage)
             self.logger().info(f"Leverage for {trading_pair} successfully set to {leverage}.")
         else:
             self.logger().network(f"Error setting leverage {leverage} for {trading_pair}: {msg}")

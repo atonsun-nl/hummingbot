@@ -38,6 +38,10 @@ class PositionHold:
         self.connector_name = connector_name
         self.trading_pair = trading_pair
         self.side = side
+        self.value_in_usdt = False
+        self.db_id = None
+        self.valuation_uncertain = False
+        self.superseded_db_ids: List[str] = []
         # Store only client order IDs
         self.order_ids = set()
 
@@ -114,7 +118,10 @@ class PositionHold:
             )
             return
 
-        for order in custom_info["held_position_orders"]:
+        self.add_orders(custom_info["held_position_orders"], executor.config.side, custom_info.get("level_id", "N/A"))
+
+    def add_orders(self, orders, executor_side, level_id="N/A"):
+        for order in orders:
             # Skip if we've already processed this order
             order_id = order.get("client_order_id")
             if order_id in self.order_ids:
@@ -160,7 +167,7 @@ class PositionHold:
                 f"trade_type={'BUY' if is_buy else 'SELL'} | "
                 f"order_type={order_type_label} | position_action={position_action} | "
                 f"amount_base={executed_amount_base} amount_quote={executed_amount_quote:.2f} | "
-                f"executor_side={executor.config.side} level={custom_info.get('level_id', 'N/A')} | "
+                f"executor_side={executor_side} level={level_id} | "
                 f"net_before={prev_net} -> net_after={self.net_amount_base} | "
                 f"avg_entry={self.avg_entry_price:.4f} realized_pnl={self.realized_pnl_quote:.4f} | "
                 f"buy_total={self.buy_amount_base} sell_total={self.sell_amount_base}"
@@ -203,6 +210,9 @@ class ExecutorOrchestrator:
     Orchestrator for various executors.
     """
     _logger = None
+    _XEMM_BUCKETS = ("NET", "BUY", "SELL")
+    _ORDINARY_BUCKET = "STANDARD"
+    _DB_DECIMAL_TOLERANCE = Decimal("0.000001")
     _executor_mapping = {
         "position_executor": PositionExecutor,
         "grid_executor": GridExecutor,
@@ -236,68 +246,22 @@ class ExecutorOrchestrator:
         self._initial_positions_initialized = False
         self._initialize_cached_performance()
 
-    def _initialize_cached_performance(self):
-        """
-        Initialize cached performance by querying the database for stored executors and positions.
-        If initial positions are provided for a controller, skip loading database positions for that controller.
-        """
-        for controller_id in self.strategy.controllers.keys():
-            if controller_id not in self.cached_performance:
-                self.cached_performance[controller_id] = PerformanceReport()
-                self.active_executors[controller_id] = []
-                self.positions_held[controller_id] = []
-        db_executors = MarketsRecorder.get_instance().get_all_executors()
-        for executor in db_executors:
-            controller_id = executor.controller_id
-            if controller_id not in self.strategy.controllers:
-                continue
-            self._update_cached_performance(controller_id, executor)
+    def _position_mode_for_market(self, connector_name: str):
+        connector = self.strategy.connectors.get(connector_name)
+        config_mode = getattr(getattr(self.strategy, "config", None), "position_mode", None)
+        return config_mode or getattr(connector, "position_mode", None)
 
-        # Load positions from database only for controllers without initial position overrides
-        db_positions = MarketsRecorder.get_instance().get_all_positions()
-        for position in db_positions:
-            controller_id = position.controller_id
-            # Skip if this controller has initial position overrides
-            if controller_id in self.initial_positions_by_controller or controller_id not in self.strategy.controllers:
-                continue
-            # Skip if the connector/trading pair is not in the current strategy markets
-            if (position.connector_name not in self.strategy.markets or
-                    position.trading_pair not in self.strategy.markets.get(position.connector_name, set())):
-                self.logger().warning(f"Skipping position for {position.connector_name}.{position.trading_pair} - "
-                                      f"not available in current strategy markets")
-                continue
-            self._load_position_from_db(controller_id, position)
+    @staticmethod
+    def _executor_sort_key(executor: ExecutorInfo):
+        return (executor.timestamp, executor.close_timestamp or 0, executor.id)
 
-    def _update_cached_performance(self, controller_id: str, executor_info: ExecutorInfo):
-        """
-        Update the cached performance for a specific controller with an executor's information.
-        """
-        if controller_id not in self.cached_performance:
-            self.cached_performance[controller_id] = PerformanceReport()
-        report = self.cached_performance[controller_id]
-        # Only add to realized PnL if not a position hold (consistent with generate_performance_report)
-        if executor_info.close_type != CloseType.POSITION_HOLD:
-            report.realized_pnl_quote += executor_info.net_pnl_quote
-            report.volume_traded += executor_info.filled_amount_quote
-        if executor_info.close_type:
-            report.close_type_counts[executor_info.close_type] = report.close_type_counts.get(executor_info.close_type,
-                                                                                              0) + 1
-
-    def _load_position_from_db(self, controller_id: str, db_position: Position):
-        """
-        Load a position from the database and recreate it as a PositionHold object.
-        Since the database only stores net position data, we reconstruct the PositionHold
-        with the assumption that it represents the remaining net position.
-        """
-        # Convert the database position back to a PositionHold object
-        side = TradeType.BUY if db_position.side == "BUY" else TradeType.SELL
-        position_hold = PositionHold(db_position.connector_name, db_position.trading_pair, side)
-
-        # Set the aggregated values from the database
+    @staticmethod
+    def _hold_from_db_row(db_position: Position, value_in_usdt: bool, bucket_side: Optional[TradeType]) -> PositionHold:
+        position_hold = PositionHold(db_position.connector_name, db_position.trading_pair, bucket_side)
+        position_hold.value_in_usdt = value_in_usdt
+        position_hold.db_id = db_position.id
         position_hold.volume_traded_quote = db_position.volume_traded_quote
         position_hold.cum_fees_quote = db_position.cum_fees_quote
-
-        # Restore net position and avg entry price from database
         if db_position.side == "BUY":
             position_hold.net_amount_base = db_position.amount
             position_hold.buy_amount_base = db_position.amount
@@ -307,10 +271,312 @@ class ExecutorOrchestrator:
             position_hold.sell_amount_base = db_position.amount
             position_hold.sell_amount_quote = db_position.amount * db_position.breakeven_price
         position_hold.avg_entry_price = db_position.breakeven_price
-        # Restore realized PnL if available
-        position_hold.realized_pnl_quote = getattr(db_position, 'realized_pnl_quote', Decimal("0"))
+        position_hold.realized_pnl_quote = getattr(db_position, "realized_pnl_quote", Decimal("0"))
+        return position_hold
 
-        # Add to positions held
+    @staticmethod
+    def _apply_xemm_leg(position: PositionHold, info: ExecutorInfo, leg: str, side: TradeType):
+        data = info.custom_info
+        base = Decimal(str(data[f"{leg}_filled_base"]))
+        if base <= 0:
+            return
+        position.add_orders([{
+            "client_order_id": f"{info.id}:{leg}",
+            "trade_type": side.name,
+            "executed_amount_base": base,
+            "executed_amount_quote": data[f"{leg}_filled_notional_native"],
+            "cumulative_fee_paid_quote": data[f"{leg}_entry_fee"],
+        }], side)
+
+    @classmethod
+    def _summary_matches_row(cls, position: PositionHold, row: Position) -> bool:
+        tol = cls._DB_DECIMAL_TOLERANCE
+        summary = position.get_position_summary(Decimal("0"))
+        if abs(summary.amount - row.amount) > tol:
+            return False
+        if summary.amount > tol and summary.side.name != row.side:
+            return False
+        return (
+            abs(summary.volume_traded_quote - row.volume_traded_quote) <= tol
+            and abs(summary.cum_fees_quote - row.cum_fees_quote) <= tol
+            and abs(summary.realized_pnl_quote - getattr(row, "realized_pnl_quote", Decimal("0"))) <= tol
+            and abs(summary.breakeven_price - row.breakeven_price) <= tol
+        )
+
+    @classmethod
+    def _replay_xemm_snapshots(cls, connector_name: str, trading_pair: str, legs, side_filter: Optional[TradeType] = None):
+        hold = PositionHold(connector_name, trading_pair, side_filter)
+        hold.value_in_usdt = True
+        snapshots = []
+        for info, leg, side in legs:
+            if side_filter is not None and side != side_filter:
+                continue
+            cls._apply_xemm_leg(hold, info, leg, side)
+            snap = PositionHold(connector_name, trading_pair, side_filter)
+            snap.value_in_usdt = True
+            snap.net_amount_base = hold.net_amount_base
+            snap.avg_entry_price = hold.avg_entry_price
+            snap.realized_pnl_quote = hold.realized_pnl_quote
+            snap.volume_traded_quote = hold.volume_traded_quote
+            snap.cum_fees_quote = hold.cum_fees_quote
+            snapshots.append(snap)
+        return hold, snapshots
+
+    def _replay_ordinary_snapshots(self, connector_name: str, trading_pair: str,
+                                   executors: List[ExecutorInfo], side_filter: Optional[TradeType] = None):
+        hold = PositionHold(connector_name, trading_pair, side_filter)
+        snapshots = []
+        for info in executors:
+            if side_filter is not None and self._determine_position_side(info) != side_filter:
+                continue
+            if not info.custom_info.get("held_position_orders"):
+                continue
+            hold.add_orders_from_executor(info)
+            snap = PositionHold(connector_name, trading_pair, side_filter)
+            snap.net_amount_base = hold.net_amount_base
+            snap.avg_entry_price = hold.avg_entry_price
+            snap.realized_pnl_quote = hold.realized_pnl_quote
+            snap.volume_traded_quote = hold.volume_traded_quote
+            snap.cum_fees_quote = hold.cum_fees_quote
+            snapshots.append(snap)
+        return hold, snapshots
+
+    def _consolidate_legacy_xemm_rows(self, rows: List[Position], connector_name: str,
+                                      trading_pair: str, xemm_legs) -> PositionHold:
+        ordered = sorted(rows, key=lambda r: (r.timestamp, r.id))
+        latest = ordered[-1]
+        if len(ordered) == 1:
+            return self._hold_from_db_row(latest, True, None)
+
+        earlier = ordered[:-1]
+        earlier_ids = [r.id for r in earlier]
+        final_hold, snapshots = self._replay_xemm_snapshots(connector_name, trading_pair, xemm_legs, None)
+
+        # Case A: full replay cumulative supersession (latest matches final replay, earlier match prefixes)
+        if snapshots and self._summary_matches_row(final_hold, latest):
+            idx = 0
+            matched_all = True
+            for row in earlier:
+                found = next(
+                    (i for i in range(idx, len(snapshots) - 1) if self._summary_matches_row(snapshots[i], row)),
+                    None,
+                )
+                if found is None:
+                    matched_all = False
+                    break
+                idx = found + 1
+            if matched_all:
+                hold = self._hold_from_db_row(latest, True, None)
+                hold.superseded_db_ids = earlier_ids
+                return hold
+
+        # Case B: suffix cumulative supersession for 2 rows when pre-older history was pruned
+        if len(ordered) == 2 and xemm_legs:
+            for k in range(len(xemm_legs)):
+                seeded = self._hold_from_db_row(ordered[0], True, None)
+                for info, leg, side in xemm_legs[k:]:
+                    self._apply_xemm_leg(seeded, info, leg, side)
+                if self._summary_matches_row(seeded, latest):
+                    hold = self._hold_from_db_row(latest, True, None)
+                    hold.superseded_db_ids = earlier_ids
+                    return hold
+
+        # Case C: disjoint BUY/SELL side snapshots for 2 rows matching side-filtered replays
+        if len(ordered) == 2 and {r.side for r in ordered} == {"BUY", "SELL"} and xemm_legs:
+            buy_row = next(r for r in ordered if r.side == "BUY")
+            sell_row = next(r for r in ordered if r.side == "SELL")
+            buy_hold, _ = self._replay_xemm_snapshots(connector_name, trading_pair, xemm_legs, TradeType.BUY)
+            sell_hold, _ = self._replay_xemm_snapshots(connector_name, trading_pair, xemm_legs, TradeType.SELL)
+            if self._summary_matches_row(buy_hold, buy_row) and self._summary_matches_row(sell_hold, sell_row):
+                final_hold.db_id = latest.id
+                final_hold.superseded_db_ids = earlier_ids
+                return final_hold
+
+        # Case D: missing/ambiguous history; never naively sum
+        self.logger().warning(
+            f"Ambiguous legacy ONEWAY XEMM snapshots for {connector_name}.{trading_pair} "
+            f"(kept={latest.id}, superseded={earlier_ids}); marking valuation uncertain."
+        )
+        hold = self._hold_from_db_row(latest, True, None)
+        hold.superseded_db_ids = earlier_ids
+        hold.valuation_uncertain = True
+        return hold
+
+    def _initialize_cached_performance(self):
+        """
+        Initialize cached performance by querying the database for stored executors and positions.
+        If initial positions are provided for a controller, skip loading database positions for that controller.
+        """
+        recorder = MarketsRecorder.get_instance()
+        db_executors = recorder.get_all_executors()
+        db_positions = recorder.get_all_positions()
+        controller_ids = list(self.strategy.controllers)
+
+        xemm_legs_by_market = {}
+        ordinary_executors_by_market = {}
+        for executor in sorted(db_executors, key=self._executor_sort_key):
+            if executor.close_type != CloseType.POSITION_HOLD:
+                continue
+            if self._is_perp_xemm(executor):
+                for leg, market, side in self._xemm_position_legs(executor):
+                    if Decimal(str(executor.custom_info.get(f"{leg}_filled_base", 0))) > 0:
+                        market_key = (executor.controller_id, market.connector_name, market.trading_pair)
+                        xemm_legs_by_market.setdefault(market_key, []).append((executor, leg, side))
+            else:
+                connector_name = getattr(executor.config, "connector_name", None)
+                trading_pair = getattr(executor.config, "trading_pair", None)
+                if connector_name and trading_pair:
+                    market_key = (executor.controller_id, connector_name, trading_pair)
+                    ordinary_executors_by_market.setdefault(market_key, []).append(executor)
+
+        if not controller_ids and (
+            any(controller_id == "main" for controller_id, _, _ in xemm_legs_by_market)
+            or any(position.controller_id == "main" and position.xemm_bucket in self._XEMM_BUCKETS
+                   for position in db_positions)
+        ):
+            controller_ids.append("main")
+
+        for controller_id in controller_ids:
+            if controller_id not in self.cached_performance:
+                self.cached_performance[controller_id] = PerformanceReport()
+                self.active_executors[controller_id] = []
+                self.positions_held[controller_id] = []
+        for executor in db_executors:
+            controller_id = executor.controller_id
+            if controller_id not in controller_ids:
+                continue
+            self._update_cached_performance(controller_id, executor)
+
+        # Load positions from database only for controllers without initial position overrides
+        positions_by_market = {}
+        for position in db_positions:
+            controller_id = position.controller_id
+            if controller_id in self.initial_positions_by_controller or controller_id not in controller_ids:
+                continue
+            if (position.connector_name not in self.strategy.markets or
+                    position.trading_pair not in self.strategy.markets.get(position.connector_name, set())):
+                self.logger().warning(f"Skipping position for {position.connector_name}.{position.trading_pair} - "
+                                      f"not available in current strategy markets")
+                continue
+            market_key = (controller_id, position.connector_name, position.trading_pair)
+            positions_by_market.setdefault(market_key, []).append(position)
+
+        for market_key, rows in positions_by_market.items():
+            controller_id, connector_name, trading_pair = market_key
+            mode = self._position_mode_for_market(connector_name)
+            is_hedge = mode == PositionMode.HEDGE
+            xemm_legs = xemm_legs_by_market.get(market_key, [])
+            ordinary_executors = ordinary_executors_by_market.get(market_key, [])
+            explicit_xemm_buckets = set()
+            legacy_xemm_oneway = []
+
+            for row in rows:
+                if row.xemm_bucket in self._XEMM_BUCKETS:
+                    explicit_xemm_buckets.add(row.xemm_bucket)
+
+            for row in rows:
+                side = TradeType.BUY if row.side == "BUY" else TradeType.SELL
+                if row.xemm_bucket in self._XEMM_BUCKETS:
+                    bucket_side = None if row.xemm_bucket == "NET" else TradeType[row.xemm_bucket]
+                    self.positions_held[controller_id].append(self._hold_from_db_row(row, True, bucket_side))
+                    continue
+                if row.xemm_bucket == self._ORDINARY_BUCKET:
+                    self.positions_held[controller_id].append(self._hold_from_db_row(row, False, side))
+                    continue
+
+                # Legacy NULL xemm_bucket classification
+                candidate_bucket = side.name if is_hedge else "NET"
+                has_xemm_for_candidate = (
+                    any(leg_side == side for _, _, leg_side in xemm_legs) if is_hedge else bool(xemm_legs)
+                )
+                # 1. No XEMM POSITION_HOLD executor for this market (or side in HEDGE) -> ordinary
+                if not has_xemm_for_candidate:
+                    self.positions_held[controller_id].append(self._hold_from_db_row(row, False, side))
+                    continue
+                # 2. Explicit XEMM row already exists for candidate bucket -> ordinary
+                if candidate_bucket in explicit_xemm_buckets:
+                    self.positions_held[controller_id].append(self._hold_from_db_row(row, False, side))
+                    continue
+                # 3. Only XEMM executors and no ordinary executors -> legacy XEMM
+                if not ordinary_executors:
+                    if is_hedge:
+                        self.positions_held[controller_id].append(self._hold_from_db_row(row, True, side))
+                    else:
+                        legacy_xemm_oneway.append(row)
+                    continue
+                # 4. Both ordinary and XEMM executors exist and no explicit XEMM bucket -> replay to classify
+                side_filter = side if is_hedge else None
+                _, xemm_snaps = self._replay_xemm_snapshots(connector_name, trading_pair, xemm_legs, side_filter)
+                _, ord_snaps = self._replay_ordinary_snapshots(
+                    connector_name, trading_pair, ordinary_executors, side_filter
+                )
+                matches_xemm = any(self._summary_matches_row(snap, row) for snap in xemm_snaps)
+                matches_ord = any(self._summary_matches_row(snap, row) for snap in ord_snaps)
+                if matches_xemm and not matches_ord:
+                    if is_hedge:
+                        self.positions_held[controller_id].append(self._hold_from_db_row(row, True, side))
+                    else:
+                        legacy_xemm_oneway.append(row)
+                elif matches_ord and not matches_xemm:
+                    self.positions_held[controller_id].append(self._hold_from_db_row(row, False, side))
+                else:
+                    self.logger().warning(
+                        f"Cannot reliably classify legacy position {row.id} for {connector_name}.{trading_pair}; "
+                        f"keeping native valuation with uncertain flag."
+                    )
+                    hold = self._hold_from_db_row(row, False, side)
+                    hold.valuation_uncertain = True
+                    self.positions_held[controller_id].append(hold)
+
+            if legacy_xemm_oneway:
+                self.positions_held[controller_id].append(
+                    self._consolidate_legacy_xemm_rows(legacy_xemm_oneway, connector_name, trading_pair, xemm_legs)
+                )
+
+    def _update_cached_performance(self, controller_id: str, executor_info: ExecutorInfo):
+        """
+        Update the cached performance for a specific controller with an executor's information.
+        """
+        if controller_id not in self.cached_performance:
+            self.cached_performance[controller_id] = PerformanceReport()
+        report = self.cached_performance[controller_id]
+        # Held positions own their PnL and fees after handoff.
+        if executor_info.close_type != CloseType.POSITION_HOLD:
+            self._refresh_quote_valuation(executor_info)
+            if not executor_info.pnl_available or not executor_info.fees_available:
+                if not hasattr(self, "_pending_quote_valuations"):
+                    self._pending_quote_valuations = {}
+                self._pending_quote_valuations[(controller_id, executor_info.id)] = executor_info.model_copy(deep=True)
+            if executor_info.pnl_available and executor_info.fees_available:
+                report.realized_pnl_quote += executor_info.net_pnl_quote
+                report.cum_fees_quote += executor_info.cum_fees_quote
+            report.volume_traded += executor_info.filled_amount_quote
+        if executor_info.close_type:
+            report.close_type_counts[executor_info.close_type] = report.close_type_counts.get(executor_info.close_type,
+                                                                                              0) + 1
+
+    def _load_position_from_db(self, controller_id: str, db_position: Position, legacy_xemm: bool = False):
+        """
+        Load a position from the database and recreate it as a PositionHold object.
+        Since the database only stores net position data, we reconstruct the PositionHold
+        with the assumption that it represents the remaining net position.
+        """
+        side = TradeType.BUY if db_position.side == "BUY" else TradeType.SELL
+        bucket = db_position.xemm_bucket
+        if bucket == self._ORDINARY_BUCKET:
+            value_in_usdt = False
+            bucket_side = side
+        elif bucket in self._XEMM_BUCKETS:
+            value_in_usdt = True
+            bucket_side = None if bucket == "NET" else TradeType[bucket]
+        elif bucket is None and legacy_xemm:
+            mode = self._position_mode_for_market(db_position.connector_name)
+            value_in_usdt = True
+            bucket_side = side if mode == PositionMode.HEDGE else None
+        else:
+            value_in_usdt = False
+            bucket_side = side
+        position_hold = self._hold_from_db_row(db_position, value_in_usdt, bucket_side)
         self.positions_held[controller_id].append(position_hold)
 
     def initialize_initial_positions(self):
@@ -482,13 +748,22 @@ class ExecutorOrchestrator:
                     position.connector_name, position.trading_pair, PriceType.MidPrice)
                 position_summary = position.get_position_summary(mid_price if not mid_price.is_nan() else Decimal("0"))
 
-                # Create a Position record (id will only be used for new positions)
+                if position.value_in_usdt:
+                    xemm_bucket = position.side.name if position.side is not None else "NET"
+                else:
+                    xemm_bucket = self._ORDINARY_BUCKET
+                record_side = (
+                    position.side.name
+                    if position_summary.amount == 0 and position.side is not None
+                    else position_summary.side.name
+                )
                 position_record = Position(
-                    id=str(uuid.uuid4()),
+                    id=position.db_id or str(uuid.uuid4()),
                     controller_id=controller_id,
                     connector_name=position_summary.connector_name,
                     trading_pair=position_summary.trading_pair,
-                    side=position_summary.side.name,
+                    side=record_side,
+                    xemm_bucket=xemm_bucket,
                     timestamp=int(self.strategy.current_timestamp * 1e3),
                     volume_traded_quote=position_summary.volume_traded_quote,
                     amount=position_summary.amount,
@@ -498,7 +773,11 @@ class ExecutorOrchestrator:
                     cum_fees_quote=position_summary.cum_fees_quote,
                 )
                 # Store or update the position in the database
-                markets_recorder.update_or_store_position(position_record)
+                superseded_ids = getattr(position, "superseded_db_ids", None)
+                if superseded_ids:
+                    markets_recorder.update_or_store_position(position_record, superseded_ids=superseded_ids)
+                else:
+                    markets_recorder.update_or_store_position(position_record)
 
         # Clear all positions after storing (avoid modifying list while iterating)
         self.positions_held.clear()
@@ -600,11 +879,14 @@ class ExecutorOrchestrator:
             if not executors_to_process:
                 continue
 
-            positions = self.positions_held.get(controller_id, [])
+            positions = self.positions_held.setdefault(controller_id, [])
 
             for executor in executors_to_process:
                 executor_info = executor.executor_info
-                self.executors_ids_position_held.append(executor_info.config.id)
+                if self._is_perp_xemm(executor_info):
+                    self._hold_xemm_positions(positions, executor_info)
+                    self.executors_ids_position_held.append(executor_info.config.id)
+                    continue
 
                 # Determine position side (handling perpetual markets)
                 position_side = self._determine_position_side(executor_info)
@@ -646,6 +928,41 @@ class ExecutorOrchestrator:
                     )
                     position.add_orders_from_executor(executor_info)
                     positions.append(position)
+                self.executors_ids_position_held.append(executor_info.config.id)
+
+    @staticmethod
+    def _is_perp_xemm(info: ExecutorInfo) -> bool:
+        return info.type == "xemm_executor" and "maker_filled_notional_native" in info.custom_info
+
+    @staticmethod
+    def _xemm_position_legs(info: ExecutorInfo):
+        buying, selling = info.config.buying_market, info.config.selling_market
+        maker_side = info.config.maker_side
+        maker, taker = (buying, selling) if maker_side == TradeType.BUY else (selling, buying)
+        taker_side = TradeType.SELL if maker_side == TradeType.BUY else TradeType.BUY
+        return (("maker", maker, maker_side), ("taker", taker, taker_side))
+
+    def _hold_xemm_positions(self, positions, info):
+        data = info.custom_info
+        for leg, market, side in self._xemm_position_legs(info):
+            base = Decimal(str(data[f"{leg}_filled_base"]))
+            if base <= 0:
+                continue
+            connector = self.strategy.connectors.get(market.connector_name)
+            bucket = side if getattr(connector, "position_mode", None) == PositionMode.HEDGE else None
+            position = next((p for p in positions if p.value_in_usdt and p.connector_name == market.connector_name
+                             and p.trading_pair == market.trading_pair and p.side == bucket), None)
+            if position is None:
+                position = PositionHold(market.connector_name, market.trading_pair, bucket)
+                position.value_in_usdt = True
+                positions.append(position)
+            position.add_orders([{
+                "client_order_id": f"{info.id}:{leg}",
+                "trade_type": side.name,
+                "executed_amount_base": base,
+                "executed_amount_quote": data[f"{leg}_filled_notional_native"],
+                "cumulative_fee_paid_quote": data[f"{leg}_entry_fee"],
+            }], side)
 
     def _determine_position_side(self, executor_info: ExecutorInfo) -> Optional[TradeType]:
         """
@@ -681,7 +998,8 @@ class ExecutorOrchestrator:
         Find an existing position that matches the executor's trading pair and side.
         """
         for position in positions:
-            if (position.trading_pair == executor_info.trading_pair and
+            if (getattr(position, "value_in_usdt", False) is not True and
+                    position.trading_pair == executor_info.trading_pair and
                     position.connector_name == executor_info.connector_name):
 
                 # If we have a specific position side, match it
@@ -711,11 +1029,15 @@ class ExecutorOrchestrator:
             self.logger().error(f"Executor ID {executor_id} is still active.")
             return
         try:
+            if executor.executor_info.close_type == CloseType.POSITION_HOLD:
+                self._update_positions_from_done_executors()
             MarketsRecorder.get_instance().store_or_update_executor(executor)
             self._update_cached_performance(controller_id, executor.executor_info)
         except Exception as e:
             self.logger().error(f"Error storing executor id {executor_id}: {str(e)}.")
             self.logger().error(f"Executor info: {executor.executor_info} | Config: {executor.config}")
+            if executor.executor_info.close_type == CloseType.POSITION_HOLD:
+                return
 
         self.active_executors[controller_id].remove(executor)
         del executor
@@ -771,7 +1093,61 @@ class ExecutorOrchestrator:
             for controller_id in all_controller_ids
         }
 
+    @staticmethod
+    def _quote_rate_to_usdt(trading_pair: str) -> Decimal:
+        from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+
+        quote = trading_pair.rsplit("-", 1)[-1]
+        if quote == "USDT":
+            return Decimal("1")
+        rate = RateOracle.get_instance().get_fresh_pair_rate(f"{quote}-USDT", 120)
+        if rate is None:
+            raise ValueError("Quote valuation unavailable")
+        return rate
+
+    @staticmethod
+    def _refresh_quote_valuation(info: ExecutorInfo):
+        data = info.custom_info
+        if not ExecutorOrchestrator._is_perp_xemm(info):
+            return
+        buying, selling = info.config.buying_market, info.config.selling_market
+        maker, taker = (buying, selling) if info.config.maker_side == TradeType.BUY else (selling, buying)
+        try:
+            maker_rate = ExecutorOrchestrator._quote_rate_to_usdt(maker.trading_pair)
+            taker_rate = ExecutorOrchestrator._quote_rate_to_usdt(taker.trading_pair)
+        except ValueError:
+            info.pnl_available = info.fees_available = False
+            return
+        maker_quote = Decimal(str(data["maker_filled_notional_native"])) * maker_rate
+        taker_quote = Decimal(str(data["taker_filled_notional_native"])) * taker_rate
+        info.cum_fees_quote = (Decimal(str(data["maker_entry_fee"])) * maker_rate
+                               + Decimal(str(data["taker_entry_fee"])) * taker_rate)
+        gross = taker_quote - maker_quote
+        if info.config.maker_side == TradeType.SELL:
+            gross = -gross
+        if (Decimal(str(data.get("maker_filled_base", "0"))) <= 0
+                or Decimal(str(data.get("taker_filled_base", "0"))) <= 0):
+            info.net_pnl_quote = Decimal("0")
+        else:
+            info.net_pnl_quote = gross - info.cum_fees_quote
+        info.net_pnl_pct = info.net_pnl_quote / maker_quote if maker_quote > 0 else Decimal("0")
+        info.pnl_available = info.fees_available = True
+
     def generate_performance_report(self, controller_id: str) -> PerformanceReport:
+        pending = getattr(self, "_pending_quote_valuations", {})
+        for key, info in list(pending.items()):
+            if key[0] != controller_id:
+                continue
+            if info.close_type == CloseType.POSITION_HOLD:
+                pending.pop(key)
+                continue
+            self._refresh_quote_valuation(info)
+            if info.pnl_available and info.fees_available:
+                cached = self.cached_performance[controller_id]
+                if info.close_type != CloseType.POSITION_HOLD:
+                    cached.realized_pnl_quote += info.net_pnl_quote
+                    cached.cum_fees_quote += info.cum_fees_quote
+                pending.pop(key)
         # Create a new report starting from cached base values
         report = PerformanceReport()
         cached_report = self.cached_performance.get(controller_id, PerformanceReport())
@@ -779,6 +1155,8 @@ class ExecutorOrchestrator:
         # Start with cached values (from DB)
         report.realized_pnl_quote = cached_report.realized_pnl_quote
         report.volume_traded = cached_report.volume_traded
+        report.cum_fees_quote = cached_report.cum_fees_quote
+        report.unvalued_executors = sum(1 for key in pending if key[0] == controller_id)
         report.close_type_counts = cached_report.close_type_counts.copy() if cached_report.close_type_counts else {}
 
         # Add data from active executors
@@ -787,14 +1165,23 @@ class ExecutorOrchestrator:
 
         for executor in active_executors:
             executor_info = executor.executor_info
+            included = not executor_info.is_done or executor_info.close_type != CloseType.POSITION_HOLD
+            if included:
+                self._refresh_quote_valuation(executor_info)
+                if not executor_info.pnl_available or not executor_info.fees_available:
+                    report.unvalued_executors += 1
+                if executor_info.fees_available:
+                    report.cum_fees_quote += executor_info.cum_fees_quote
             if not executor_info.is_done:
-                report.unrealized_pnl_quote += executor_info.net_pnl_quote
+                if executor_info.pnl_available:
+                    report.unrealized_pnl_quote += executor_info.net_pnl_quote
                 report.volume_traded += executor_info.filled_amount_quote
             else:
                 # For done executors, only add to realized PnL if they're not already in position holds
                 # Position holds will be counted separately to avoid double counting
                 if executor_info.close_type != CloseType.POSITION_HOLD:
-                    report.realized_pnl_quote += executor_info.net_pnl_quote
+                    if executor_info.pnl_available:
+                        report.realized_pnl_quote += executor_info.net_pnl_quote
                     report.volume_traded += executor_info.filled_amount_quote
                 if executor_info.close_type:
                     report.close_type_counts[executor_info.close_type] = report.close_type_counts.get(executor_info.close_type, 0) + 1
@@ -812,16 +1199,27 @@ class ExecutorOrchestrator:
                 position.connector_name, position.trading_pair, PriceType.MidPrice)
             position_summary = position.get_position_summary(mid_price if not mid_price.is_nan() else Decimal("0"))
 
-            # Update report with position data
-            # Position summary realized_pnl_quote is already net of fees (calculated correctly in position logic)
-            report.realized_pnl_quote += position_summary.realized_pnl_quote
-            report.volume_traded += position_summary.volume_traded_quote
-            report.unrealized_pnl_quote += position_summary.unrealized_pnl_quote
             positions_summary.append(position_summary)
+            if getattr(position, "valuation_uncertain", False):
+                report.unvalued_executors += 1
+                report.volume_available = False
+                continue
+            try:
+                rate = (self._quote_rate_to_usdt(position.trading_pair)
+                        if getattr(position, "value_in_usdt", False) is True else Decimal("1"))
+            except ValueError:
+                report.unvalued_executors += 1
+                report.volume_available = False
+                continue
+            report.realized_pnl_quote += position_summary.realized_pnl_quote * rate
+            report.volume_traded += position_summary.volume_traded_quote * rate
+            report.unrealized_pnl_quote += position_summary.unrealized_pnl_quote * rate
+            report.cum_fees_quote += position_summary.cum_fees_quote * rate
 
         # Set the positions summary (don't use dynamic attribute)
         report.positions_summary = positions_summary
 
+        report.pnl_available = report.fees_available = report.unvalued_executors == 0
         # Calculate global PNL values
         report.global_pnl_quote = report.unrealized_pnl_quote + report.realized_pnl_quote
         report.global_pnl_pct = (report.global_pnl_quote / report.volume_traded) * 100 if report.volume_traded != 0 else Decimal(0)

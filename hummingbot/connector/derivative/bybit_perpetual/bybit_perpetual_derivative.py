@@ -224,17 +224,18 @@ class BybitPerpetualDerivative(PerpetualDerivativePyBase):
         **kwargs,
     ) -> Tuple[str, float]:
         position_idx = self._get_position_idx(trade_type, position_action)
+        post_only = order_type == OrderType.LIMIT_MAKER
         data = {
             "category": "linear" if bybit_utils.is_linear_perpetual(trading_pair) else "inverse",
             "side": "Buy" if trade_type == TradeType.BUY else "Sell",
             "symbol": await self.exchange_symbol_associated_to_pair(trading_pair),
             "qty": str(amount),
-            "timeInForce": CONSTANTS.DEFAULT_TIME_IN_FORCE,
+            "timeInForce": "PostOnly" if post_only else CONSTANTS.DEFAULT_TIME_IN_FORCE,
             "closeOnTrigger": position_action == PositionAction.CLOSE,
             "orderLinkId": order_id,
             "reduceOnly": position_action == PositionAction.CLOSE,
             "positionIdx": position_idx,
-            "orderType": CONSTANTS.ORDER_TYPE_MAP[order_type],
+            "orderType": CONSTANTS.ORDER_TYPE_MAP[OrderType.LIMIT if post_only else order_type],
         }
         if order_type.is_limit_type():
             data["price"] = str(price)
@@ -248,7 +249,13 @@ class BybitPerpetualDerivative(PerpetualDerivativePyBase):
             **kwargs,
         )
 
-        self._validate_exchange_response(resp, before_text="Error submitting order {order_id}: ")
+        try:
+            self._validate_exchange_response(resp, before_text=f"Error submitting order {order_id}: ")
+        except IOError as error:
+            if resp.get("retCode") in (110007, 330005, 110003):
+                error.order_failure = {"failure_stage": "rejected", "exchange": self.name,
+                                       "error_code": str(resp["retCode"])}
+            raise
 
         return str(resp["result"]["orderId"]), self.current_timestamp
 
@@ -491,6 +498,36 @@ class BybitPerpetualDerivative(PerpetualDerivativePyBase):
         available_balance_str = balance_data.get("availableWithdrawal", "0.0")
         return Decimal(available_balance_str)
 
+    async def entry_account_clear(self, trading_pair: str, mode: PositionMode, margin_mode: str,
+                                  leverage: int, expected_amount: Decimal = Decimal("0")) -> bool:
+        symbol = await self.exchange_symbol_associated_to_pair(trading_pair)
+        params = {"category": "linear" if bybit_utils.is_linear_perpetual(trading_pair) else "inverse",
+                  "symbol": symbol}
+        orders, positions, account = await safe_gather(
+            self._api_get(path_url=CONSTANTS.QUERY_ACTIVE_ORDER_PATH_URL, params={**params, "openOnly": 0},
+                          trading_pair=trading_pair, is_auth_required=True),
+            self._api_get(path_url=CONSTANTS.GET_POSITIONS_PATH_URL, params=params,
+                          trading_pair=trading_pair, is_auth_required=True),
+            self._api_get(path_url=CONSTANTS.ACCOUNT_INFO_PATH_URL, trading_pair=trading_pair, is_auth_required=True),
+        )
+        if any(response["retCode"] != CONSTANTS.RET_CODE_OK for response in (orders, positions, account)):
+            raise IOError("Bybit account state request failed")
+        open_orders = orders["result"]
+        rows = positions["result"]["list"]
+        indices = {CONSTANTS.POSITION_IDX_ONEWAY} if mode == PositionMode.ONEWAY else {
+            CONSTANTS.POSITION_IDX_HEDGE_BUY, CONSTANTS.POSITION_IDX_HEDGE_SELL}
+        expected_margin = {"CROSS": "REGULAR_MARGIN", "ISOLATED": "ISOLATED_MARGIN"}.get(margin_mode)
+        return (
+            not open_orders["list"] and not open_orders.get("nextPageCursor")
+            and bool(rows) and not positions["result"].get("nextPageCursor")
+            and sum((Decimal(row["size"]) * (1 if row["side"] == "Buy" else -1) for row in rows),
+                    Decimal("0")) == expected_amount
+            and sum((Decimal(row["size"]) for row in rows), Decimal("0")) == abs(expected_amount)
+            and all(row["symbol"] == symbol and int(row["positionIdx"]) in indices
+                    and Decimal(row["leverage"]) == leverage for row in rows)
+            and expected_margin is not None and account["result"]["marginMode"] == expected_margin
+        )
+
     async def _update_positions(self):
         """
         Retrieves all positions using the REST API.
@@ -592,6 +629,7 @@ class BybitPerpetualDerivative(PerpetualDerivativePyBase):
                 new_state=CONSTANTS.ORDER_STATE[order_msg["orderStatus"]],
                 client_order_id=client_order_id,
                 exchange_order_id=order_msg["orderId"],
+                misc_updates={"executed_amount_base": order_msg.get("cumExecQty")},
             )
         except IOError as ex:
             if self._is_request_exception_related_to_time_synchronizer(request_exception=ex):

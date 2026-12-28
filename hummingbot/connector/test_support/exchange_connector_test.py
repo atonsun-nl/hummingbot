@@ -822,6 +822,7 @@ class AbstractExchangeConnectorTests:
                 "The order will not be created."
             )
             misc_updates = {
+                "failure_stage": "validation",
                 "error_message": error_message,
                 "error_type": "ValueError"
             }

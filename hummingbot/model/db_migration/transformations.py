@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, MetaData, Table, Text, select
+from sqlalchemy import Column, Integer, MetaData, Table, Text, inspect, select
 
 from hummingbot.model.db_migration.base_transformation import DatabaseTransformation
 from hummingbot.model.decimal_type_decorator import SqliteDecimal
@@ -211,3 +211,21 @@ class AddFundingPaymentIdentity(DatabaseTransformation):
     @property
     def to_version(self):
         return 2026102501
+
+
+class AddXEMMPositionBucket(DatabaseTransformation):
+    def apply(self, db_handle: SQLConnectionManager) -> SQLConnectionManager:
+        with db_handle.engine.begin() as connection:
+            if "xemm_bucket" not in {column["name"] for column in inspect(connection).get_columns("Position")}:
+                table = connection.dialect.identifier_preparer.quote("Position")
+                column_type = Text().compile(dialect=connection.dialect)
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN xemm_bucket {column_type} NULL")
+        return db_handle
+
+    @property
+    def name(self):
+        return "AddXEMMPositionBucket"
+
+    @property
+    def to_version(self):
+        return 2026122801

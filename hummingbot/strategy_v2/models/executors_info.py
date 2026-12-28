@@ -27,6 +27,8 @@ class ExecutorInfo(BaseModel):
     net_pnl_pct: Decimal
     net_pnl_quote: Decimal
     cum_fees_quote: Decimal
+    pnl_available: bool = True
+    fees_available: bool = True
     filled_amount_quote: Decimal
     # Trading volume generated, in quote. Defaults to filled_amount_quote, which is the
     # same number for any executor that places orders. An LP executor overrides it: its
@@ -62,6 +64,11 @@ class ExecutorInfo(BaseModel):
 
 
 class PerformanceReport(BaseModel):
+    pnl_available: bool = True
+    fees_available: bool = True
+    volume_available: bool = True
+    unvalued_executors: int = 0
+    cum_fees_quote: Decimal = Decimal("0")
     realized_pnl_quote: Decimal = Decimal("0")
     unrealized_pnl_quote: Decimal = Decimal("0")
     unrealized_pnl_pct: Decimal = Decimal("0")

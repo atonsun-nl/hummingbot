@@ -369,6 +369,29 @@ class TestStrategyV2Base(IsolatedAsyncioWrapperTestCase):
         self.assertIn("150", status)
         self.assertIn("15.00%", status)
 
+    def test_format_status_with_unavailable_fx_in_one_controller(self):
+        self.strategy.ready_to_trade = True
+        self.strategy.markets = {"mock_paper_exchange": {"ETH-USDT"}}
+        controller = MagicMock()
+        controller.to_format_status.return_value = []
+        self.strategy.controllers = {"known": controller, "pending": controller}
+        self.strategy.controller_reports = {
+            "known": {"executors": [], "positions": [], "performance": self.create_mock_performance_report()},
+            "pending": {"executors": [], "positions": [], "performance": PerformanceReport(
+                pnl_available=False, fees_available=False, unvalued_executors=1)},
+        }
+        status = self.strategy.format_status()
+        self.assertIn("GLOBAL TOTAL", status)
+        self.assertIn("N/A (FX pending)", status)
+        total_row = next(line for line in status.splitlines() if "GLOBAL TOTAL" in line)
+        self.assertIn("1000", total_row)
+        self.assertIn("N/A (FX pending)", total_row)
+        self.strategy.controller_reports["pending"]["performance"].volume_available = False
+        status = self.strategy.format_status()
+        total_row = next(line for line in status.splitlines() if "GLOBAL TOTAL" in line)
+        self.assertNotIn("1000", total_row)
+        self.assertEqual("N/A (FX pending)", total_row.split("|")[-2].strip())
+
     async def test_listen_to_executor_actions(self):
         self.strategy.actions_queue = MagicMock()
         # Simulate some actions being returned, followed by an exception to break the loop.

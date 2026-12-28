@@ -133,6 +133,8 @@ class ExecutorBase(RunnableBase):
             close_type=self.close_type,
             close_timestamp=self.close_timestamp,
             config=self.config,
+            pnl_available=Decimal(str(self.net_pnl_quote)).is_finite(),
+            fees_available=Decimal(str(self.cum_fees_quote)).is_finite(),
             net_pnl_pct=_safe_decimal(self.net_pnl_pct),
             net_pnl_quote=_safe_decimal(self.net_pnl_quote),
             cum_fees_quote=_safe_decimal(self.cum_fees_quote),

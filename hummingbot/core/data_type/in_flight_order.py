@@ -118,6 +118,7 @@ class InFlightOrder:
 
         self.last_update_timestamp: float = creation_timestamp
 
+        self.terminal_events = set()
         self.order_fills: Dict[str, TradeUpdate] = {}  # Dict[trade_id, TradeUpdate]
 
         self.exchange_order_id_update_event = asyncio.Event()
@@ -245,6 +246,11 @@ class InFlightOrder:
                                   in data.get("order_fills", {}).items()})
         order.last_update_timestamp = data.get("last_update_timestamp", order.creation_timestamp)
 
+        emitted = data.get("terminal_events")
+        if emitted is None:
+            emitted = [order.current_state.name] if order.current_state in (
+                OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED) else []
+        order.terminal_events.update(OrderState[state] for state in emitted)
         order.check_filled_condition()
         order.check_processed_by_exchange_condition()
 
@@ -266,6 +272,7 @@ class InFlightOrder:
             "executed_amount_base": str(self.executed_amount_base),
             "executed_amount_quote": str(self.executed_amount_quote),
             "last_state": str(self.current_state.value),
+            "terminal_events": sorted(state.name for state in self.terminal_events),
             "leverage": str(self.leverage),
             "position": self.position.value,
             "creation_timestamp": self.creation_timestamp,

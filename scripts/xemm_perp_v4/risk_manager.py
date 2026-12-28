@@ -13,6 +13,7 @@ from hummingbot.core.event.event_forwarder import EventForwarder
 from hummingbot.core.event.events import AccountEvent
 
 from .config import XEMMPerpTieredScannerConfig, is_perpetual_connector
+from .execution_math import venue_pair
 
 
 class RiskManager:
@@ -48,7 +49,8 @@ class RiskManager:
         for e in executors:
             if not getattr(e, "is_done", False):
                 continue
-            v = getattr(e, "net_pnl_quote", None) or Decimal("0")
+            info = getattr(e, "custom_info", None) or {}
+            v = info.get("entry_net_pnl_quote", getattr(e, "net_pnl_quote", None)) or Decimal("0")
             try:
                 total += Decimal(str(v))
             except Exception:
@@ -168,7 +170,12 @@ class RiskManager:
                 continue
             for pair in sample_pairs:
                 try:
-                    actual_lev = int(connector.get_leverage(pair))
+                    native_pair = venue_pair(cn, pair)
+                    if (callable(getattr(type(connector), "entry_account_clear", None))
+                            and not connector.is_leverage_confirmed(native_pair, self.config.leverage)):
+                        leverage_skipped = True
+                        continue
+                    actual_lev = int(connector.get_leverage(native_pair))
                     if actual_lev != self.config.leverage:
                         problems.append(
                             f"{cn} {pair}: leverage={actual_lev}x "
@@ -191,8 +198,7 @@ class RiskManager:
         elif leverage_skipped:
             if not self._leverage_deferred_logged:
                 self.logger.info(
-                    "[PERP SETUP] Position mode & margin OK. Leverage validation "
-                    "deferred (lazy_setup=True, no pairs activated yet)."
+                    "[PERP SETUP] Leverage validation deferred until exchange confirmation."
                 )
                 self._leverage_deferred_logged = True
         else:
@@ -265,7 +271,7 @@ class RiskManager:
                 continue
             for pair in all_pairs:
                 try:
-                    connector.set_leverage(pair, self.config.leverage)
+                    connector.set_leverage(venue_pair(connector_name, pair), self.config.leverage)
                     setup_pairs.add(pair)
                 except Exception as e:
                     self.logger.warning(
@@ -285,10 +291,10 @@ class RiskManager:
             if not is_perpetual_connector(connector_name):
                 continue
             try:
-                connector.set_leverage(trading_pair, self.config.leverage)
+                connector.set_leverage(venue_pair(connector_name, trading_pair), self.config.leverage)
                 self.logger.info(
                     f"[LAZY SETUP] {connector_name} {trading_pair}: "
-                    f"leverage set to {self.config.leverage}x"
+                    f"requested leverage {self.config.leverage}x"
                 )
             except Exception as e:
                 err_msg = str(e).lower()

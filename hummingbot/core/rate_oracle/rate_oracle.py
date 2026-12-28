@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 import typing
 from decimal import Decimal
 from typing import Dict, Optional
@@ -80,6 +81,8 @@ class RateOracle(NetworkBase):
         super().__init__()
         self._source: RateSourceBase = source if source is not None else GateIoRateSource()
         self._prices: Dict[str, Decimal] = {}
+        self._price_updated_at: Dict[str, float] = {}
+        self._last_source_prices: Optional[Dict[str, Decimal]] = None
         self._fetch_price_task: Optional[asyncio.Task] = None
         self._ready_event = asyncio.Event()
         self._quote_token = quote_token if quote_token is not None else "USD"
@@ -146,6 +149,8 @@ class RateOracle(NetworkBase):
     @source.setter
     def source(self, new_source: RateSourceBase):
         self._source = new_source
+        self._last_source_prices = None
+        self._price_updated_at.clear()
 
     @property
     def quote_token(self) -> str:
@@ -156,6 +161,8 @@ class RateOracle(NetworkBase):
         if new_token != self._quote_token:
             self._quote_token = new_token
             self._prices = {}
+            self._price_updated_at.clear()
+            self._last_source_prices = None
 
     @property
     def prices(self) -> Dict[str, Decimal]:
@@ -262,12 +269,27 @@ class RateOracle(NetworkBase):
         Update keys in self._prices with new prices
         """
         self._prices[pair] = price
+        self._price_updated_at[pair] = time.monotonic()
+
+    def get_fresh_pair_rate(self, pair: str, max_age: float) -> Optional[Decimal]:
+        base, quote = split_hb_trading_pair(pair)
+        now = time.monotonic()
+        for key in (pair, combine_to_hb_trading_pair(base=quote, quote=base)):
+            rate = self._prices.get(key)
+            if (rate is not None and rate.is_finite() and rate > 0
+                    and now - self._price_updated_at.get(key, -float("inf")) <= max_age):
+                return rate if key == pair else Decimal("1") / rate
+        return None
 
     async def _fetch_price_loop(self):
         while True:
             try:
                 new_prices = await self._source.get_prices(quote_token=self._quote_token)
-                self._prices.update(new_prices)
+                # Several sources return the same cached snapshot between HTTP queries.
+                if new_prices is not self._last_source_prices:
+                    self._last_source_prices = new_prices
+                    for pair, price in new_prices.items():
+                        self.set_price(pair, price)
 
                 if self._prices:
                     self._ready_event.set()

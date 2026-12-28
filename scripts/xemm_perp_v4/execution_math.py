@@ -5,6 +5,34 @@ from math import lcm
 from typing import Dict
 
 
+def is_lighter(connector_name: str) -> bool:
+    return connector_name.lower() in ("lighter_perpetual", "lighter_perpetual_testnet")
+
+
+def venue_pair(connector_name: str, pair: str) -> str:
+    if is_lighter(connector_name) and pair.endswith("-USDT"):
+        return pair[:-4] + "USDC"
+    return pair
+
+
+def scanner_pair(connector_name: str, pair: str) -> str:
+    if is_lighter(connector_name) and pair.endswith("-USDC"):
+        return pair[:-4] + "USDT"
+    return pair
+
+
+def quote_to_usdt(connector_name: str, pair: str) -> Decimal:
+    if not is_lighter(connector_name) or not venue_pair(connector_name, pair).endswith("-USDC"):
+        return Decimal("1")
+    from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+
+    # MarketDataProvider refreshes this pair every 60 seconds.
+    rate = RateOracle.get_instance().get_fresh_pair_rate("USDC-USDT", max_age=120)
+    if rate is None or not rate.is_finite() or rate <= 0:
+        raise ValueError("USDC-USDT conversion rate unavailable")
+    return rate
+
+
 def common_base_amount(amount: Decimal, increments) -> Decimal:
     """Round down to a quantity valid on every venue's base lot grid."""
     increments = tuple(Decimal(str(step)) for step in increments)

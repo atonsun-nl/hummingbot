@@ -1,5 +1,7 @@
 import asyncio
-from decimal import Decimal
+import re
+import time
+from decimal import ROUND_DOWN, Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from lighter import SignerClient
@@ -37,7 +39,7 @@ from hummingbot.core.api_throttler.data_types import RateLimit
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
-from hummingbot.core.data_type.trade_fee import TradeFeeBase
+from hummingbot.core.data_type.trade_fee import TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
 from hummingbot.core.utils.async_utils import safe_ensure_future, safe_gather
 from hummingbot.core.utils.estimate_fee import build_perpetual_trade_fee
@@ -50,6 +52,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
 
     SHORT_POLL_INTERVAL = 5.0
     LONG_POLL_INTERVAL = 60.0
+    TRADING_FEES_INTERVAL = 60
 
     def __init__(
         self,
@@ -81,6 +84,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         self._markets_by_id = {}
         self._markets_by_trading_pair = {}
         self._markets_by_exchange_symbol = {}
+        self._account_fee_cache: Optional[Tuple[Decimal, Decimal, float]] = None
         self._tx_lock = asyncio.Lock()
         self._account_ready_lock = asyncio.Lock()
         # Single-flight task for WS-triggered balance refresh: Lighter's account_all_assets
@@ -268,14 +272,13 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
 
     async def _status_polling_loop_fetch_updates(self):
         await self._ensure_account_ready()
-        await safe_gather(
-            self._update_trade_history(),
-            self._update_orders(),
-            self._update_balances(),
-            self._update_positions(),
-        )
+        await safe_gather(self._update_order_status(), self._update_balances(), self._update_positions())
 
     async def _update_order_status(self):
+        try:
+            await self._update_trade_history()
+        except Exception:
+            self.logger().warning("Could not refresh Lighter trade history.", exc_info=True)
         await self._update_orders()
 
     async def _update_lost_orders_status(self):
@@ -290,6 +293,8 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         order_type: OrderType,
         price: Decimal,
         position_action: PositionAction = PositionAction.NIL,
+        order_expiry: Optional[int] = None,
+        _diagnostic_dispatch_guard=None,
         **kwargs,
     ) -> Tuple[str, float]:
         await self._ensure_account_ready()
@@ -306,6 +311,8 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         reduce_only = position_action == PositionAction.CLOSE
 
         async with self._tx_lock:
+            if _diagnostic_dispatch_guard is not None:
+                _diagnostic_dispatch_guard()
             if order_type is OrderType.MARKET:
                 _, tx_response, error = await self._signer_client.create_market_order(
                     market_index=market.market_id,
@@ -316,6 +323,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
                     reduce_only=reduce_only,
                 )
             else:
+                expiry_kwargs = {} if order_expiry is None else {"order_expiry": order_expiry}
                 tif = self._signer_client.ORDER_TIME_IN_FORCE_GOOD_TILL_TIME
                 if order_type is OrderType.LIMIT_MAKER:
                     tif = self._signer_client.ORDER_TIME_IN_FORCE_POST_ONLY
@@ -328,6 +336,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
                     order_type=self._signer_client.ORDER_TYPE_LIMIT,
                     time_in_force=tif,
                     reduce_only=reduce_only,
+                    **expiry_kwargs,
                 )
 
         if error is not None:
@@ -346,7 +355,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         async with self._tx_lock:
             _, tx_response, error = await self._signer_client.cancel_order(
                 market_index=market.market_id,
-                order_index=int(order_data["order_id"]),
+                order_index=int(self._confirm_order_index(tracked_order, order_data)),
             )
         if error is not None:
             raise IOError(f"Error cancelling Lighter order {order_id}: {error}")
@@ -365,9 +374,16 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         price: Decimal = s_decimal_NaN,
         is_maker: Optional[bool] = None,
     ) -> TradeFeeBase:
+        maker = is_maker if is_maker is not None else order_type is OrderType.LIMIT_MAKER
+        rates = self.account_fee_rates(f"{base_currency}-{quote_currency}")
+        if rates is not None:
+            return TradeFeeBase.new_perpetual_fee(
+                fee_schema=self.trade_fee_schema(), position_action=position_action,
+                percent=rates[0 if maker else 1],
+            )
         return build_perpetual_trade_fee(
             exchange=self.name,
-            is_maker=is_maker if is_maker is not None else order_type is OrderType.LIMIT_MAKER,
+            is_maker=maker,
             position_action=position_action,
             base_currency=base_currency,
             quote_currency=quote_currency,
@@ -378,7 +394,28 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         )
 
     async def _update_trading_fees(self):
-        return
+        if not self.is_trading_required:
+            return
+        try:
+            await self._ensure_account_ready()
+            result = await self._api_get(
+                path_url=CONSTANTS.ACCOUNT_LIMITS_PATH_URL,
+                params={"account_index": self._account_index},
+                is_auth_required=True,
+            )
+            maker, taker = (Decimal(str(result[f"current_{side}_fee_tick"])) / Decimal("1000000")
+                            for side in ("maker", "taker"))
+            if result.get("code") != 200 or any(not fee.is_finite() or abs(fee) >= 1 for fee in (maker, taker)):
+                raise ValueError("Invalid Lighter account fee response")
+            self._account_fee_cache = (maker, taker, time.monotonic())
+        except Exception:
+            self.logger().warning("Could not refresh Lighter account fees.", exc_info=True)
+
+    def account_fee_rates(self, trading_pair: str) -> Optional[Tuple[Decimal, Decimal, float]]:
+        if trading_pair not in self._markets_by_trading_pair or self._account_fee_cache is None:
+            return None
+        maker, taker, loaded_at = self._account_fee_cache
+        return maker, taker, time.monotonic() - loaded_at
 
     async def _update_trade_history(self):
         if not self._order_tracker.all_fillable_orders:
@@ -392,19 +429,69 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         }
         for market_id in market_ids:
             response = await self._api_get(
-                path_url=CONSTANTS.RECENT_TRADES_PATH_URL,
+                path_url=CONSTANTS.TRADES_PATH_URL,
                 params={
+                    "account_index": self._account_index,
                     "market_id": market_id,
+                    "sort_by": "timestamp",
                     "limit": 100,
                 },
+                is_auth_required=True,
             )
+            if response.get("code") != 200:
+                raise IOError("Lighter account trades request failed")
             for trade in response.get("trades", []):
                 trade_update = self._trade_update_from_trade(trade)
                 if trade_update is not None:
                     self._order_tracker.process_trade_update(trade_update)
 
+    @staticmethod
+    def _confirm_order_index(order: InFlightOrder, data: Dict[str, Any]) -> str:
+        index = data.get("order_index")
+        if index is None:
+            index = data.get("order_id")
+        if index is None or not str(index).isdigit():
+            raise ValueError(f"Lighter response has no order index for {order.client_order_id}")
+        index = str(index)
+        client_id = data.get("client_order_id", data.get("client_order_index"))
+        if client_id is not None and str(client_id) != order.client_order_id:
+            raise ValueError("Lighter response contains a conflicting client order ID")
+        if order.exchange_order_id not in (None, order.client_order_id, index):
+            raise ValueError("Lighter response contains a conflicting exchange order ID")
+        if order.exchange_order_id in (None, order.client_order_id):
+            order.update_exchange_order_id(index)
+        return index
+
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
-        return []
+        await self._ensure_account_ready()
+        order_index = order.exchange_order_id
+        if not order_index or order_index == order.client_order_id:
+            data = await self._find_order(tracked_order=order, include_inactive=True)
+            if not data:
+                return []
+            order_index = self._confirm_order_index(order, data)
+        return await self._trade_updates_for_order_index(order, order_index)
+
+    async def _trade_updates_for_order_index(self, order: InFlightOrder, order_index: str) -> List[TradeUpdate]:
+        market = self.market_info_for_trading_pair(order.trading_pair)
+        params = {"account_index": self._account_index, "market_id": market.market_id,
+                  "order_index": int(order_index), "sort_by": "timestamp", "limit": 100}
+        updates, seen_cursors = [], set()
+        while True:
+            response = await self._api_get(path_url=CONSTANTS.TRADES_PATH_URL, params=params, is_auth_required=True)
+            if response.get("code") != 200:
+                raise IOError("Lighter order fills request failed")
+            for trade in response.get("trades", []):
+                update = self._trade_update_from_trade(trade, order=order, order_index=str(order_index))
+                if update is not None:
+                    updates.append(update)
+            cursor = response.get("next_cursor")
+            if not cursor:
+                return updates
+            if cursor in seen_cursors:
+                raise IOError("Lighter returned a repeated trades cursor")
+            seen_cursors.add(cursor)
+            params["cursor"] = cursor
 
     @staticmethod
     def _order_misc_updates(order_data: Dict[str, Any], state: OrderState) -> Optional[Dict[str, Any]]:
@@ -417,6 +504,12 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             "error_type": status,
             "error_message": f"Exchange order status: {status}",
         }
+
+    def _order_awaits_fills(self, order_data, tracked_order, state) -> bool:
+        expected = tracked_order.amount if state == OrderState.FILLED else Decimal("0")
+        if "filled_base_amount" in order_data:
+            expected = max(expected, self._safe_decimal(order_data["filled_base_amount"]))
+        return expected > tracked_order.executed_amount_base
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         order_data = await self._find_order(tracked_order=tracked_order, include_inactive=True)
@@ -431,19 +524,33 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
                     update_timestamp=self.current_timestamp,
                     new_state=tracked_order.current_state,
                     client_order_id=tracked_order.client_order_id,
-                    exchange_order_id=tracked_order.exchange_order_id,
+                    exchange_order_id=None,
                 )
             raise IOError(f"{CONSTANTS.ORDER_NOT_EXIST_MESSAGE}: {tracked_order.client_order_id}")
+        order_index = self._confirm_order_index(tracked_order, order_data)
         new_state = order_state_from_order_data(order_data)
+        if self._order_awaits_fills(order_data, tracked_order, new_state):
+            try:
+                fills = await self._trade_updates_for_order_index(tracked_order, order_index)
+                for fill in fills:
+                    self._order_tracker.process_trade_update(fill)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger().warning("Could not recover Lighter order fills; terminal status deferred.", exc_info=True)
+            if (new_state in (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
+                    and self._order_awaits_fills(order_data, tracked_order, new_state)):
+                new_state = OrderState.PARTIALLY_FILLED
         return OrderUpdate(
             trading_pair=tracked_order.trading_pair,
             update_timestamp=normalize_timestamp_to_seconds(
                 order_data.get("updated_at", order_data.get("transaction_time"))
             ),
             new_state=new_state,
-            client_order_id=str(order_data["client_order_id"]),
-            exchange_order_id=str(order_data["order_id"]),
-            misc_updates=self._order_misc_updates(order_data=order_data, state=new_state),
+            client_order_id=tracked_order.client_order_id,
+            exchange_order_id=order_index,
+            misc_updates={**(self._order_misc_updates(order_data=order_data, state=new_state) or {}),
+                          "executed_amount_base": str(self._safe_decimal(order_data.get("filled_base_amount")))},
         )
 
     async def _update_balances(self):
@@ -469,6 +576,12 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             self._account_available_balances[asset_name] = available if asset_name == CONSTANTS.COLLATERAL_TOKEN else total_balance - locked_balance
             remote_asset_names.add(asset_name)
 
+        collateral_token = CONSTANTS.COLLATERAL_TOKEN
+        if collateral_token not in remote_asset_names and account.get("collateral") is not None:
+            self._account_balances[collateral_token] = self._safe_decimal(account["collateral"])
+            self._account_available_balances[collateral_token] = available
+            remote_asset_names.add(collateral_token)
+
         for asset_name in local_asset_names.difference(remote_asset_names):
             del self._account_balances[asset_name]
             del self._account_available_balances[asset_name]
@@ -485,6 +598,69 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             await self._update_balances()
         except Exception:
             self.logger().exception("WS-triggered balance refresh failed.")
+
+    async def entry_account_clear(self, trading_pair: str, mode: PositionMode, margin_mode: str,
+                                  leverage: int, expected_amount: Decimal = Decimal("0")) -> bool:
+        try:
+            await self._ensure_account_ready()
+            market = self.market_info_for_trading_pair(trading_pair)
+            orders, account_response = await safe_gather(
+                self._api_get(
+                    path_url=CONSTANTS.ACCOUNT_ACTIVE_ORDERS_PATH_URL,
+                    params={"account_index": self._account_index, "market_id": market.market_id},
+                    is_auth_required=True,
+                ),
+                self._api_get(path_url=CONSTANTS.BALANCE_PATH_URL, params=self._account_lookup_params()),
+            )
+        except Exception:
+            getattr(self, "_leverage_confirmations", {}).pop(trading_pair, None)
+            raise
+        try:
+            if orders.get("code") != 200 or not isinstance(orders.get("orders"), list):
+                raise IOError("Lighter active orders request failed")
+            account = extract_account_snapshot(account_response, account_index=self._account_index)
+            rows = []
+            for row in account["positions"]:
+                raw_market_id = row["market_id"]
+                # JSON floats may already have rounded a fractional ID to an integer.
+                # Decimal also accepts underscores, so validate strings before conversion.
+                if not (type(raw_market_id) is int and raw_market_id >= 0 or
+                        isinstance(raw_market_id, str)
+                        and re.fullmatch(r"[0-9]+(?:\.0+)?", raw_market_id)):
+                    raise ValueError("Invalid market_id in Lighter account snapshot")
+                market_id = Decimal(raw_market_id)
+                if market_id == market.market_id:
+                    rows.append(row)
+            # The SDK truncates IMF to basis points; the account API reports percent.
+            expected_imf = Decimal(int(Decimal("10000") / leverage)) / Decimal("100")
+            settings_valid = bool(rows) and all(
+                Decimal(str(row["margin_mode"])) == 0
+                and "initial_margin_fraction" in row
+                and Decimal(str(row["initial_margin_fraction"])) == expected_imf
+                for row in rows
+            )
+            amounts = [Decimal(str(row["position"])) for row in rows]
+            signs = [Decimal(str(row["sign"])) if amount else Decimal("0")
+                     for row, amount in zip(rows, amounts)]
+            settings_valid = settings_valid and all(
+                amount.is_finite() and amount >= 0 and (amount == 0 or sign in (-1, 1))
+                for amount, sign in zip(amounts, signs)
+            )
+            if not settings_valid:
+                getattr(self, "_leverage_confirmations", {}).pop(trading_pair, None)
+                return False
+            return (
+                mode == PositionMode.ONEWAY and margin_mode == "CROSS" and not orders["orders"]
+                and not orders.get("next_cursor")
+                and sum((amount * sign for amount, sign in zip(amounts, signs)), Decimal("0")) == expected_amount
+                and sum(amounts, Decimal("0")) == abs(expected_amount)
+            )
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            getattr(self, "_leverage_confirmations", {}).pop(trading_pair, None)
+            return False
+        except Exception:
+            getattr(self, "_leverage_confirmations", {}).pop(trading_pair, None)
+            raise
 
     async def _update_positions(self):
         account_response = await self._api_get(
@@ -525,11 +701,12 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         market = self.market_info_for_trading_pair(trading_pair)
         margin_mode = getattr(self._signer_client, "CROSS_MARGIN_MODE", 0)
         try:
-            _, tx_response, error = await self._signer_client.update_leverage(
-                market_index=market.market_id,
-                margin_mode=margin_mode,
-                leverage=int(leverage),
-            )
+            async with self._tx_lock:
+                _, tx_response, error = await self._signer_client.update_leverage(
+                    market_index=market.market_id,
+                    margin_mode=margin_mode,
+                    leverage=int(leverage),
+                )
         except Exception as e:
             return False, str(e)
 
@@ -538,8 +715,27 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
 
         if not self._is_tx_response_success(tx_response):
             return False, f"Unexpected leverage response: {tx_response}"
+        tx_hash = tx_response.get("tx_hash") if isinstance(tx_response, dict) else getattr(tx_response, "tx_hash", None)
+        if not tx_hash:
+            return False, "Lighter did not return a leverage transaction hash"
 
-        return True, ""
+        for _ in range(8):
+            try:
+                tx = await asyncio.wait_for(self._api_get(
+                    path_url=CONSTANTS.TX_PATH_URL, params={"by": "hash", "value": tx_hash},
+                ), timeout=2)
+                if tx.get("code") == 200 and tx.get("hash") == tx_hash:
+                    if tx["status"] == CONSTANTS.TX_STATUS_EXECUTED:
+                        return True, ""
+                    if tx["status"] == CONSTANTS.TX_STATUS_FAILED:
+                        return False, "Lighter rejected the leverage transaction"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # A newly submitted transaction may not be indexed yet.
+                pass
+            await asyncio.sleep(0.5)
+        return False, "Lighter leverage transaction is still unconfirmed"
 
     async def _fetch_last_fee_payment(self, trading_pair: str) -> Tuple[float, Decimal, Decimal]:
         if self._markets_by_exchange_symbol == {}:
@@ -721,11 +917,18 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
     @staticmethod
     def _match_order(tracked_order: InFlightOrder, orders: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         for order in orders:
-            if str(order.get("client_order_id", "")) == tracked_order.client_order_id:
+            client_id = str(order.get("client_order_id", order.get("client_order_index", "")))
+            index = str(order.get("order_index", order.get("order_id", "")))
+            if client_id and client_id != tracked_order.client_order_id:
+                continue
+            if (tracked_order.exchange_order_id not in (None, tracked_order.client_order_id)
+                    and index != tracked_order.exchange_order_id):
+                continue
+            if client_id == tracked_order.client_order_id:
                 return order
             if (
-                tracked_order.exchange_order_id is not None
-                and str(order.get("order_id", "")) == tracked_order.exchange_order_id
+                tracked_order.exchange_order_id not in (None, tracked_order.client_order_id)
+                and str(order.get("order_index", order.get("order_id", ""))) == tracked_order.exchange_order_id
             ):
                 return order
         return None
@@ -749,7 +952,15 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             tracked_order = self._order_tracker.all_updatable_orders.get(client_order_id)
             if tracked_order is None:
                 continue
+            try:
+                order_index = self._confirm_order_index(tracked_order, order)
+            except ValueError:
+                self.logger().warning("Ignoring Lighter order event without a valid exchange ID.")
+                continue
             new_state = order_state_from_order_data(order)
+            if (new_state in (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
+                    and self._order_awaits_fills(order, tracked_order, new_state)):
+                continue
             order_update = OrderUpdate(
                 trading_pair=tracked_order.trading_pair,
                 update_timestamp=normalize_timestamp_to_seconds(
@@ -757,7 +968,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
                 ),
                 new_state=new_state,
                 client_order_id=client_order_id,
-                exchange_order_id=str(order.get("order_id")),
+                exchange_order_id=order_index,
                 misc_updates=self._order_misc_updates(order_data=order, state=new_state),
             )
             self._order_tracker.process_order_update(order_update)
@@ -804,37 +1015,63 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             pos_key = self._perpetual_trading.position_key(position.trading_pair, position.position_side)
             self._perpetual_trading.set_position(pos_key, position)
 
-    def _trade_update_from_trade(self, trade: Dict[str, Any]) -> Optional[TradeUpdate]:
+    def _trade_update_from_trade(
+        self, trade: Dict[str, Any], order: Optional[InFlightOrder] = None, order_index: Optional[str] = None,
+    ) -> Optional[TradeUpdate]:
         details = own_trade_details(trade, account_index=self._account_index)
         if details is None:
             return None
 
-        trade_type, client_order_id, exchange_order_id, is_maker = details
-        tracked_order = self._order_tracker.all_fillable_orders.get(client_order_id)
+        _, client_order_id, exchange_order_id, is_maker = details
+        if order is not None:
+            client_matches = bool(client_order_id) and client_order_id == order.client_order_id
+            exchange_matches = bool(exchange_order_id) and exchange_order_id == order_index
+            if (not (client_matches or exchange_matches)
+                    or (client_order_id and not client_matches)
+                    or (exchange_order_id and not exchange_matches)):
+                return None
+        tracked_order = order or self._order_tracker.all_fillable_orders.get(client_order_id)
         if tracked_order is None and exchange_order_id:
             tracked_order = self._order_tracker.all_fillable_orders_by_exchange_order_id.get(exchange_order_id)
         if tracked_order is None:
             return None
 
         market = self.market_info_for_market_id(int(trade["market_id"]))
+        if market.trading_pair != tracked_order.trading_pair or details[0] != tracked_order.trade_type:
+            return None
+        if exchange_order_id.isdigit() and client_order_id == tracked_order.client_order_id:
+            self._confirm_order_index(tracked_order, {"order_id": exchange_order_id})
         position_action = (
             tracked_order.position
             if tracked_order.position in [PositionAction.OPEN, PositionAction.CLOSE]
             else PositionAction.OPEN
         )
-        fee = TradeFeeBase.new_perpetual_fee(
-            fee_schema=self.trade_fee_schema(),
-            position_action=position_action,
-            percent=market.maker_fee if is_maker else market.taker_fee,
-        )
         price = self._safe_decimal(trade["price"])
         size = self._safe_decimal(trade["size"])
+        side = "maker" if is_maker else "taker"
+        fee_ticks = trade.get(f"{side}_fee")
+        integrator_key = f"integrator_{side}_fee"
+        integrator_ticks = self._safe_decimal(trade.get(integrator_key, 0))
+        rates = self.account_fee_rates(tracked_order.trading_pair)
+        rate = rates[0 if is_maker else 1] if rates is not None else (market.maker_fee if is_maker else market.taker_fee)
+        flat_fees = []
+        if fee_ticks is not None or integrator_key in trade:
+            venue_rate = self._safe_decimal(fee_ticks) / Decimal("1000000")
+            notional = Decimal(str(trade.get("usd_amount", price * size)))
+            venue_fee = (notional * venue_rate).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+            integrator_fee = (notional * integrator_ticks / Decimal("1000000")).quantize(
+                Decimal("0.000001"), rounding=ROUND_DOWN)
+            flat_fees = [TokenAmount(market.quote_asset, venue_fee + integrator_fee)]
+            rate = Decimal("0")
+        fee = TradeFeeBase.new_perpetual_fee(
+            fee_schema=self.trade_fee_schema(), position_action=position_action, percent=rate, flat_fees=flat_fees,
+        )
         return TradeUpdate(
-            trade_id=str(trade["trade_id"]),
+            trade_id=str(trade.get("trade_id_str") or trade["trade_id"]),
             client_order_id=tracked_order.client_order_id,
             exchange_order_id=exchange_order_id,
             trading_pair=tracked_order.trading_pair,
-            fill_timestamp=normalize_timestamp_to_seconds(trade.get("transaction_time")),
+            fill_timestamp=normalize_timestamp_to_seconds(trade.get("transaction_time") or trade.get("timestamp")),
             fill_price=price,
             fill_base_amount=size,
             fill_quote_amount=price * size,
@@ -869,7 +1106,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         initial_margin_fraction = raw_position.get("initial_margin_fraction")
         if initial_margin_fraction not in (None, "", "0", 0):
             try:
-                leverage = Decimal("1") / self._safe_decimal(initial_margin_fraction)
+                leverage = Decimal("100") / self._safe_decimal(initial_margin_fraction)
             except Exception:
                 leverage = Decimal("1")
 

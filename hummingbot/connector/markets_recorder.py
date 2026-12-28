@@ -7,9 +7,10 @@ import time
 from decimal import Decimal
 from math import isfinite
 from shutil import move
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 import pandas as pd
+from sqlalchemy import or_
 from sqlalchemy.orm import Query, Session
 
 from hummingbot import data_path
@@ -235,6 +236,10 @@ class MarketsRecorder:
             existing_executor = session.query(Executors).filter(Executors.id == executor.config.id).one_or_none()
             serialized_config = executor.executor_info.model_dump_json()
             executor_dict = json.loads(serialized_config)
+            # Keep valuation metadata in the existing JSON column for older databases.
+            valuation = {key: executor_dict.pop(key, True) for key in ("pnl_available", "fees_available")}
+            if not all(valuation.values()) or "quote_valuation" in executor_dict["custom_info"]:
+                executor_dict["custom_info"] = {**executor_dict["custom_info"], "quote_valuation": valuation}
             if existing_executor:
                 # Update existing executor
                 for attr, value in executor_dict.items():
@@ -250,27 +255,50 @@ class MarketsRecorder:
             session.add(position)
             session.commit()
 
-    def update_or_store_position(self, position: Position):
+    def update_or_store_position(self, position: Position, superseded_ids: Optional[Iterable[str]] = None):
         with self._sql_manager.get_new_session() as session:
-            # Check if a position already exists for this controller, connector, trading pair, and side
-            existing_position = session.query(Position).filter(
+            same_market = session.query(Position).filter(
                 Position.controller_id == position.controller_id,
                 Position.connector_name == position.connector_name,
                 Position.trading_pair == position.trading_pair,
-                Position.side == position.side
-            ).first()
+            )
+            if position.xemm_bucket in ("NET", "BUY", "SELL"):
+                # A net position can flip direction without changing its bucket.
+                # Reuse the row ID when upgrading a restored legacy snapshot.
+                existing_position = same_market.filter(Position.id == position.id).first()
+                if existing_position is None:
+                    existing_position = same_market.filter(Position.xemm_bucket == position.xemm_bucket).first()
+            else:
+                ordinary_scope = same_market.filter(
+                    or_(Position.xemm_bucket.is_(None), Position.xemm_bucket == "STANDARD")
+                )
+                existing_position = ordinary_scope.filter(Position.id == position.id).first()
+                if existing_position is None:
+                    existing_position = ordinary_scope.filter(Position.side == position.side).first()
 
             if existing_position:
-                # Update the existing position
+                existing_position.side = position.side
+                existing_position.xemm_bucket = position.xemm_bucket
                 existing_position.timestamp = position.timestamp
                 existing_position.volume_traded_quote = position.volume_traded_quote
                 existing_position.amount = position.amount
                 existing_position.breakeven_price = position.breakeven_price
                 existing_position.unrealized_pnl_quote = position.unrealized_pnl_quote
+                existing_position.realized_pnl_quote = position.realized_pnl_quote
                 existing_position.cum_fees_quote = position.cum_fees_quote
+                kept_id = existing_position.id
             else:
                 # Insert new position
                 session.add(position)
+                kept_id = position.id
+
+            if superseded_ids:
+                stale_ids = {pid for pid in superseded_ids if pid and pid != kept_id}
+                if stale_ids:
+                    same_market.filter(
+                        Position.id.in_(stale_ids),
+                        Position.xemm_bucket.is_(None),
+                    ).delete(synchronize_session=False)
 
             session.commit()
 
@@ -343,18 +371,20 @@ class MarketsRecorder:
             else:
                 return query.limit(number_of_rows).all()
 
-    def save_market_states(self, config_file_path: str, market: ConnectorBase, session: Session):
+    def save_market_states(self, config_file_path: str, market: ConnectorBase, session: Session,
+                           tracking_state: Optional[Dict] = None):
+        state = market.tracking_states if tracking_state is None else tracking_state
         market_states: Optional[MarketState] = self.get_market_states(config_file_path, market, session=session)
         timestamp: int = self.db_timestamp
 
         if market_states is not None:
-            market_states.saved_state = market.tracking_states
+            market_states.saved_state = state
             market_states.timestamp = timestamp
         else:
             market_states = MarketState(config_file_path=config_file_path,
                                         market=market.display_name,
                                         timestamp=timestamp,
-                                        saved_state=market.tracking_states)
+                                        saved_state=state)
             session.add(market_states)
 
     def _did_update_tracking_state(self, event_tag, market, evt):

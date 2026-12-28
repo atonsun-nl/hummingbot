@@ -11,7 +11,8 @@ import time
 from decimal import Decimal
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .discovery import _aiohttp_get_json, parse_gate_perp_tickers
+from .discovery import _aiohttp_get_json, fetch_lighter_tickers, parse_gate_perp_tickers
+from .execution_math import is_lighter, quote_to_usdt, venue_pair
 
 try:
     import aiohttp
@@ -46,7 +47,7 @@ class RestScanner:
         connector = self.connectors.get(connector_name)
         if connector and hasattr(connector, 'exchange_symbol_associated_to_pair'):
             try:
-                sym = await connector.exchange_symbol_associated_to_pair(trading_pair)
+                sym = await connector.exchange_symbol_associated_to_pair(venue_pair(connector_name, trading_pair))
                 if sym:
                     self.symbol_map[key] = sym
                     return sym
@@ -55,6 +56,8 @@ class RestScanner:
         # Deliberately not cached: this guess is wrong on venues that suffix
         # their symbols (KuCoin's ANIME-USDT is ANIMEUSDTM). Caching it while
         # the connector is still warming up would poison the map permanently.
+        if is_lighter(connector_name):
+            return trading_pair.rsplit("-", 1)[0]
         return trading_pair.replace("-", "")
 
     async def start_scan_loop(self, rest_universe: List[str], is_stop_triggered: Callable[[], bool]):
@@ -106,6 +109,8 @@ class RestScanner:
         self, connector_name: str, rest_universe: List[str]
     ) -> Dict[str, Tuple[Decimal, Decimal]]:
         cn_lower = connector_name.lower()
+        if is_lighter(cn_lower):
+            return await self._fetch_lighter_perp_tickers(connector_name, rest_universe)
         if "binance" in cn_lower and "perpetual" in cn_lower:
             return await self._fetch_binance_perp_tickers(connector_name, rest_universe)
         elif "kucoin" in cn_lower and "perpetual" in cn_lower:
@@ -119,6 +124,21 @@ class RestScanner:
         else:
             self.logger.debug(f"[REST SCAN] No REST parser for {connector_name}, skipping")
             return {}
+
+    async def _fetch_lighter_perp_tickers(
+        self, connector_name: str, rest_universe: List[str]
+    ) -> Dict[str, Tuple[Decimal, Decimal]]:
+        connector = self.connectors[connector_name]
+        markets = []
+        for pair in rest_universe:
+            try:
+                market = connector.market_info_for_trading_pair(venue_pair(connector_name, pair))
+            except KeyError:
+                continue
+            self.symbol_map[(connector_name, pair)] = market.exchange_symbol
+            markets.append(market)
+        rows = await fetch_lighter_tickers(connector_name, markets)
+        return {symbol: values[:2] for symbol, values in rows.items()}
 
     async def _fetch_gate_perp_tickers(
         self, connector_name: str, rest_universe: List[str]
@@ -309,8 +329,13 @@ class RestScanner:
         if maker_data is None or taker_data is None:
             return None
 
-        maker_bid, maker_ask = maker_data
-        taker_bid, taker_ask = taker_data
+        try:
+            maker_rate = quote_to_usdt(maker_cn, trading_pair)
+            taker_rate = quote_to_usdt(taker_cn, trading_pair)
+        except ValueError:
+            return None
+        maker_bid, maker_ask = (price * maker_rate for price in maker_data)
+        taker_bid, taker_ask = (price * taker_rate for price in taker_data)
 
         maker_mid = (maker_bid + maker_ask) / Decimal("2")
         taker_mid = (taker_bid + taker_ask) / Decimal("2")

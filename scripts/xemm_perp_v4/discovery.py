@@ -4,11 +4,15 @@ XEMM Perp Tiered Scanner v4 — Auto-Discovery of USDT Perpetual Pairs.
 Async fetch via aiohttp, sync wrapper for init_markets.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import threading
 from decimal import Decimal
 from typing import Dict, List, Optional, Set, Tuple
+
+from .execution_math import is_lighter, scanner_pair
 
 try:
     import aiohttp
@@ -160,6 +164,8 @@ async def _async_fetch_gate_tickers(session: aiohttp.ClientSession) -> Dict[str,
 
 async def _async_fetch_exchange_pairs(connector_name: str, session: aiohttp.ClientSession) -> Set[str]:
     cn = connector_name.lower()
+    if is_lighter(cn):
+        return {scanner_pair(cn, pair) for pair in await _async_fetch_lighter_markets(session, cn)}
     if "binance" in cn and "perpetual" in cn:
         return await _async_fetch_binance_perp_pairs(session)
     if "kucoin" in cn and "perpetual" in cn:
@@ -175,6 +181,63 @@ async def _async_fetch_exchange_pairs(connector_name: str, session: aiohttp.Clie
 
 
 # --- Prescan spread helpers (used during discovery phase) ---
+
+async def _async_fetch_lighter_markets(session, connector_name):
+    from hummingbot.connector.derivative.lighter_perpetual.lighter_perpetual_api_order_book_data_source import (
+        LighterPerpetualAPIOrderBookDataSource,
+    )
+    from hummingbot.connector.derivative.lighter_perpetual.lighter_perpetual_api_utils import (
+        perpetual_markets_from_exchange_info,
+    )
+
+    data = await LighterPerpetualAPIOrderBookDataSource.market_metadata_snapshot(connector_name)
+    if not isinstance(data, dict) or data.get("code") != 200:
+        return {}
+    return {market.trading_pair: market for market in perpetual_markets_from_exchange_info(data)
+            if market.base_asset.isascii() and "-" not in market.base_asset and "/" not in market.base_asset
+            and not market.raw_info.get("is_frozen")
+            and not market.raw_info.get("market_config", {}).get("force_reduce_only")}
+
+
+async def fetch_lighter_tickers(connector_name, markets) -> Dict[str, Tuple[Decimal, Decimal, Decimal]]:
+    from hummingbot.connector.derivative.lighter_perpetual.lighter_perpetual_api_order_book_data_source import (
+        LighterPerpetualAPIOrderBookDataSource,
+    )
+
+    by_id = {market.market_id: market for market in markets}
+    rows = await LighterPerpetualAPIOrderBookDataSource.market_stats_snapshot(connector_name, set(by_id))
+    result = {}
+    for market_id, row in rows.items():
+        market = by_id[market_id]
+        try:
+            bid = Decimal(str(row["best_bid_price"]))
+            ask = Decimal(str(row["best_ask_price"]))
+            volume = Decimal(str(row.get("daily_quote_token_volume", 0)))
+            if all(value.is_finite() for value in (bid, ask, volume)) and 0 < bid <= ask and volume >= 0:
+                result[market.exchange_symbol] = bid, ask, volume
+        except (KeyError, ArithmeticError, ValueError, TypeError):
+            continue
+    return result
+
+
+async def _async_fetch_lighter_tickers(session, connector_name, common_pairs):
+    markets = await _async_fetch_lighter_markets(session, connector_name)
+    selected = {scanner_pair(connector_name, pair): market for pair, market in markets.items()
+                if scanner_pair(connector_name, pair) in common_pairs}
+    try:
+        rows = await fetch_lighter_tickers(connector_name, selected.values())
+    except Exception as exc:
+        _log.warning("[DISCOVERY] Lighter market stats unavailable: %s", exc)
+        rows = {}
+    result = {}
+    for pair, market in selected.items():
+        if market.exchange_symbol in rows:
+            result[pair] = tuple(float(value) for value in rows[market.exchange_symbol])
+        else:
+            # The market metadata still has turnover for volume filtering.
+            volume = market.raw_info.get("daily_quote_token_volume", 0)
+            result[pair] = (0.0, 0.0, float(volume or 0))
+    return result
 
 async def _async_fetch_binance_tickers(session: aiohttp.ClientSession) -> Dict[str, Tuple[float, float, float]]:
     result = {}
@@ -298,6 +361,8 @@ async def _async_prescan_spreads_and_volumes(
         cn = connector_name.lower()
         if "perpetual" not in cn:
             return {}
+        if is_lighter(cn):
+            return await _async_fetch_lighter_tickers(session, cn, common_pairs)
         if "binance" in cn:
             return await _async_fetch_binance_tickers(session)
         if "kucoin" in cn:
@@ -310,8 +375,18 @@ async def _async_prescan_spreads_and_volumes(
             return await _async_fetch_gate_tickers(session)
         return {}
 
-    maker_tickers, taker_tickers = await asyncio.gather(
-        fetch_tickers(maker_connector), fetch_tickers(taker_connector)
+    lighter = is_lighter(maker_connector) or is_lighter(taker_connector)
+
+    async def fetch_conversion_rate():
+        if not lighter:
+            return 1.0
+        from hummingbot.core.rate_oracle.rate_oracle import RateOracle
+
+        rate = RateOracle.get_instance().get_fresh_pair_rate("USDC-USDT", 120)
+        return float(rate) if rate is not None else None
+
+    maker_tickers, taker_tickers, conversion_rate = await asyncio.gather(
+        fetch_tickers(maker_connector), fetch_tickers(taker_connector), fetch_conversion_rate(),
     )
 
     spreads: List[Tuple[str, float]] = []
@@ -325,6 +400,14 @@ async def _async_prescan_spreads_and_volumes(
             continue
         mk_bid, mk_ask, mk_vol = mk
         tk_bid, tk_ask, tk_vol = tk
+        if conversion_rate is not None:
+            if is_lighter(maker_connector):
+                mk_bid, mk_ask, mk_vol = (value * conversion_rate for value in mk)
+            if is_lighter(taker_connector):
+                tk_bid, tk_ask, tk_vol = (value * conversion_rate for value in tk)
+        if lighter and (conversion_rate is None or min(mk_bid, mk_ask, tk_bid, tk_ask) <= 0):
+            volumes[pair] = (mk_vol + tk_vol) / 2
+            continue
 
         # Sanity gate: an implausible mid divergence means the two venues list
         # different assets under the same ticker, not an arb.

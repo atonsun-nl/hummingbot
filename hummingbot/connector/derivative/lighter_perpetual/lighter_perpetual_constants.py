@@ -16,9 +16,13 @@ TESTNET_WS_URL = "wss://testnet.zklighter.elliot.ai/stream"
 ORDER_BOOK_DETAILS_PATH_URL = "/api/v1/orderBookDetails"
 ORDER_BOOK_ORDERS_PATH_URL = "/api/v1/orderBookOrders"
 ACCOUNT_PATH_URL = "/api/v1/account"
+ACCOUNT_LIMITS_PATH_URL = "/api/v1/accountLimits"
 ACCOUNT_ACTIVE_ORDERS_PATH_URL = "/api/v1/accountActiveOrders"
 ACCOUNT_INACTIVE_ORDERS_PATH_URL = "/api/v1/accountInactiveOrders"
 TRADES_PATH_URL = "/api/v1/trades"
+TX_PATH_URL = "/api/v1/tx"
+TX_STATUS_FAILED = 0
+TX_STATUS_EXECUTED = 2
 RECENT_TRADES_PATH_URL = "/api/v1/recentTrades"
 FUNDING_RATES_PATH_URL = "/api/v1/funding-rates"
 POSITION_FUNDING_PATH_URL = "/api/v1/positionFunding"
@@ -254,6 +258,12 @@ def generate_account_limit(account_type: str, staked_lit: int = 0) -> List[RateL
             linked_limits=[LinkedLimitWeightPair(ALL_ENDPOINTS_LIMIT, weight=WEIGHT_DEFAULT)],
         ),
         RateLimit(
+            ACCOUNT_LIMITS_PATH_URL,
+            limit=WEIGHT_DEFAULT,
+            time_interval=60,
+            linked_limits=[LinkedLimitWeightPair(ALL_ENDPOINTS_LIMIT, weight=WEIGHT_DEFAULT)],
+        ),
+        RateLimit(
             ACCOUNT_ACTIVE_ORDERS_PATH_URL,
             limit=WEIGHT_DEFAULT,
             time_interval=60,
@@ -293,8 +303,15 @@ def generate_account_limit(account_type: str, staked_lit: int = 0) -> List[RateL
             linked_limits=[LinkedLimitWeightPair(ALL_ENDPOINTS_LIMIT, weight=WEIGHT_INACTIVE_ORDERS)],
         ),
         # ------------------------------------------------------------------
-        # trades / recentTrades — weight 600
+        # Transaction status uses the standard read weight.
         # ------------------------------------------------------------------
+        RateLimit(
+            TX_PATH_URL,
+            limit=WEIGHT_DEFAULT,
+            time_interval=60,
+            linked_limits=[LinkedLimitWeightPair(ALL_ENDPOINTS_LIMIT, weight=WEIGHT_DEFAULT)],
+        ),
+        # Trades and recentTrades use weight 600.
         RateLimit(
             TRADES_PATH_URL,
             limit=WEIGHT_TRADES,

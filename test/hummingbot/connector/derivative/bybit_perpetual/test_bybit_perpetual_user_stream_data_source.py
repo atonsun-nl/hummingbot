@@ -125,23 +125,56 @@ class BybitPerpetualUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(CONSTANTS.WS_AUTHENTICATE_USER_ENDPOINT_NAME,
                          web_utils.endpoint_from_message(authentication_request))
 
-        expected_payload = {"op": "subscribe",
+        expected_payload = {"op": "subscribe", "req_id": "order",
                             "args": ["order"]}
         self.assertEqual(expected_payload, subscription_orders_request)
 
-        expected_payload = {"op": "subscribe",
+        expected_payload = {"op": "subscribe", "req_id": "position",
                             "args": ["position"]}
         self.assertEqual(expected_payload, subscription_positions_request)
 
-        expected_payload = {"op": "subscribe",
+        expected_payload = {"op": "subscribe", "req_id": "execution",
                             "args": ["execution"]}
         self.assertEqual(expected_payload, subscription_executions_request)
 
-        expected_payload = {"op": "subscribe",
+        expected_payload = {"op": "subscribe", "req_id": "wallet",
                             "args": ["wallet"]}
         self.assertEqual(expected_payload, subscription_wallet_request)
 
         self.assertGreater(self.data_source.last_recv_time, initial_last_recv_time)
+
+    async def test_session_requires_auth_and_every_subscription_ack(self):
+        ws = AsyncMock()
+        await self.data_source._subscribe_channels(ws)
+        self.assertIsNone(self.data_source.connection_id)
+
+        async def deliver(payload):
+            async def frames():
+                from types import SimpleNamespace
+                yield SimpleNamespace(data=payload)
+            ws.iter_messages = frames
+            await self.data_source._process_ws_messages(ws, asyncio.Queue())
+
+        await deliver({"op": "auth", "success": True})
+        self.assertIsNone(self.data_source.connection_id)
+        topics = sorted(self.data_source._pending_subscriptions)
+        for topic in topics[:-1]:
+            await deliver({"op": "subscribe", "success": True, "req_id": topic})
+            self.assertIsNone(self.data_source.connection_id)
+        await deliver({"op": "subscribe", "success": True, "req_id": topics[-1]})
+        previous = self.data_source.connection_id
+        self.assertIsNotNone(previous)
+        with self.assertRaises(IOError):
+            await deliver({"op": "subscribe", "success": False})
+        self.assertIsNone(self.data_source.connection_id)
+        await self.data_source._subscribe_channels(ws)
+        self.data_source._authenticated = False
+        for topic in topics:
+            await deliver({"op": "subscribe", "success": True, "req_id": topic})
+        self.assertIsNone(self.data_source.connection_id)
+        await deliver({"op": "auth", "success": True})
+        self.assertIsNotNone(self.data_source.connection_id)
+        self.assertIsNot(previous, self.data_source.connection_id)
 
     @patch("aiohttp.ClientSession.ws_connect", new_callable=AsyncMock)
     async def test_listen_for_user_stream_authentication_failure(self, ws_connect_mock):

@@ -742,6 +742,20 @@ class MarketsRecorderTests(IsolatedAsyncioWrapperTestCase):
             query = session.query(Executors)
             executors = query.all()
         self.assertEqual(1, len(executors))
+        legacy = executors[0].to_executor_info()
+        self.assertTrue(legacy.pnl_available)
+        self.assertTrue(legacy.fees_available)
+        self.assertEqual({}, legacy.custom_info)
+        for available in (False, True):
+            position_executor_mock.executor_info = legacy.model_copy(update={
+                "pnl_available": available, "fees_available": available})
+            recorder.store_or_update_executor(position_executor_mock)
+            with self.manager.get_new_session() as session:
+                row = session.query(Executors).filter(Executors.id == "123").one()
+                restored = row.to_executor_info()
+            self.assertEqual(available, restored.pnl_available)
+            self.assertEqual(available, restored.fees_available)
+            self.assertEqual(Decimal("10"), restored.net_pnl_quote)
 
     def test_add_market(self):
         """Test adding a new market dynamically to the recorder."""

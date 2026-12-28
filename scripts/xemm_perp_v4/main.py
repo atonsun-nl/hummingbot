@@ -27,7 +27,7 @@ from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction,
 from .bybit_adapter import install_bybit_runtime_fixes
 from .config import PROFIT_BOUND_LOWER_BPS, PROFIT_BOUND_UPPER_BPS, XEMMPerpTieredScannerConfig, is_perpetual_connector
 from .discovery import AIOHTTP_AVAILABLE as DISCOVERY_AIOHTTP_AVAILABLE, discover_pairs_sync
-from .execution_math import common_base_amount, round_trip_projection
+from .execution_math import common_base_amount, is_lighter, quote_to_usdt, round_trip_projection, scanner_pair, venue_pair
 from .funding_carry import FundingCarryEngine
 from .hedge_manager import HedgeManager
 from .perp_executor import PerpXEMMExecutor
@@ -60,9 +60,18 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 "Use v2_xemm_fast_scanner.py for spot."
             )
 
+        names = (config.maker_connector, config.taker_connector)
+        lighter = next((cn for cn in names if is_lighter(cn)), None)
+        if lighter and (config.position_mode != PositionMode.ONEWAY or config.margin_mode.upper() != "CROSS"):
+            raise ValueError("Lighter requires position_mode=ONEWAY and margin_mode=CROSS.")
+
         excluded = {p.strip().upper() for p in config.excluded_pairs.split(",") if p.strip()}
         extra_ws = set(config.parse_scan_pairs())
         extra_rest = set(config.parse_rest_discovery_pairs())
+        if lighter:
+            excluded = {scanner_pair(lighter, pair) for pair in excluded}
+            extra_ws = {scanner_pair(lighter, pair) for pair in extra_ws}
+            extra_rest = {scanner_pair(lighter, pair) for pair in extra_rest}
 
         if config.auto_discover_pairs:
             all_pairs, spread_rank = discover_pairs_sync(
@@ -73,14 +82,18 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 vol_filter_bottom=float(config.volume_filter_bottom_percentile),
             )
             _log.info(f"[DISCOVERY] Final set: {len(all_pairs)} pairs total.")
+            if lighter:
+                all_pairs = {scanner_pair(lighter, pair) for pair in all_pairs}
+                spread_rank = [(scanner_pair(lighter, pair), spread) for pair, spread in spread_rank]
             all_pairs -= excluded
+            spread_rank = [(pair, spread) for pair, spread in spread_rank if pair in all_pairs]
             if not all_pairs:
                 raise ValueError(
                     "Auto-discovery found 0 common USDT perpetual pairs. "
                     "Check connector names and network connectivity."
                 )
             if spread_rank:
-                ranked_pairs = [p for p, _ in spread_rank]
+                ranked_pairs = list(dict.fromkeys(p for p, _ in spread_rank))
                 fallback = all_pairs - set(ranked_pairs)
                 ranked_pairs.extend(sorted(fallback))
             else:
@@ -91,7 +104,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 + ", ".join(f"{p}={s * 100:.3f}%" for p, s in spread_rank[:10])
             )
         else:
-            all_pairs = extra_ws | extra_rest
+            all_pairs = (extra_ws | extra_rest) - excluded
             if not all_pairs:
                 raise ValueError(
                     "auto_discover_pairs=False and no manual pairs specified. "
@@ -102,10 +115,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         config.discovered_pairs = all_pairs
         config.rest_only_pairs = all_pairs - ws_subset
 
-        cls.markets = {
-            config.maker_connector: ws_subset,
-            config.taker_connector: ws_subset,
-        }
+        cls.markets = {cn: {venue_pair(cn, pair) for pair in ws_subset} for cn in names}
 
     def __init__(self, connectors: Dict[str, ConnectorBase], config: XEMMPerpTieredScannerConfig):
         super().__init__(connectors, config)
@@ -129,13 +139,21 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             config, connectors, self.market_data_provider,
             self._spread_engine, self.logger(),
         )
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+        recorder = MarketsRecorder.get_instance()
+        self._hedge_manager._accounting_recorder = recorder
+        recorder.restore_market_states(recorder._config_file_path, self._hedge_manager)
         self._risk_manager = RiskManager(config, connectors, self.logger())
         self._position_auditor = PositionAuditor(connectors, self.logger())
+        if any(is_lighter(cn) for cn in self.markets):
+            self.market_data_provider.initialize_rate_sources([
+                ConnectorPair(connector_name="binance", trading_pair="USDC-USDT"),
+            ])
 
         # --- Internal state ---
         all_registered: Set[str] = set()
-        for pairs in self.markets.values():
-            all_registered |= pairs
+        for cn, pairs in self.markets.items():
+            all_registered.update(scanner_pair(cn, pair) for pair in pairs)
 
         self._spread_engine.ws_universe = sorted(all_registered)
         self._all_discovered_pairs: Set[str] = self.config.discovered_pairs or all_registered
@@ -168,6 +186,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         self._entry_block_log = {}
         self._pilot_started_at = None
         self._terminal_order_events = {}
+        self._entry_account_checks = {}
         # Raw connector closes need independent listeners throughout shutdown.
         # The strategy base's own tracked-order lifecycle can finish earlier.
         self._close_event_forwarders = []
@@ -301,8 +320,9 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                     removed = []
                     for cn in (self.config.maker_connector, self.config.taker_connector):
                         books = self.connectors[cn].order_book_tracker.order_books
-                        removed.append(replaced not in books or
-                                       await self.market_data_provider.remove_order_book(cn, replaced))
+                        native_pair = venue_pair(cn, replaced)
+                        removed.append(native_pair not in books or
+                                       await self.market_data_provider.remove_order_book(cn, native_pair))
                     if not all(removed):
                         self.logger().error(f"[OB-SUB] Could not release {replaced}; promotion deferred")
                         self._pending_ob_subscriptions.add(pair)
@@ -313,10 +333,10 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                     self._spread_engine.ws_universe.append(pair)
                     self._spread_engine.ws_replacements.pop(pair)
                 ok_maker = await self.market_data_provider.initialize_order_book(
-                    self.config.maker_connector, pair
+                    self.config.maker_connector, venue_pair(self.config.maker_connector, pair)
                 )
                 ok_taker = await self.market_data_provider.initialize_order_book(
-                    self.config.taker_connector, pair
+                    self.config.taker_connector, venue_pair(self.config.taker_connector, pair)
                 )
                 if ok_maker and ok_taker:
                     self._spread_engine.rest_promoted_pairs.add(pair)
@@ -345,10 +365,14 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         self.update_executors_info()
         self._schedule_close_reconciliation()
         if not self.market_data_provider.ready:
+            checks = getattr(self, "_entry_account_checks", {})
+            for check in checks.values():
+                check[2].cancel()
+            checks.clear()
             # Fill-driven residual handling and reconciliation must survive a
             # public-data outage; normal entries/exits still require ready books.
             self._hedge_manager.register_completed_hedges(self.get_all_executors(), self.current_timestamp)
-            self._hedge_manager._try_settle(self.current_timestamp)
+            self._hedge_manager._try_settle(self.current_timestamp, background=True)
             for eid, info in list(self._hedge_manager._all_hedges().items()):
                 self._hedge_manager._balance_close(eid, info, self.current_timestamp)
             for oid, idx in list(self._hedge_manager.pending_close_orders.items()):
@@ -492,19 +516,23 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             if hm.close_order_index.get(oid) is not idx:
                 continue
             idx["next_status_reconcile_ts"] = time.monotonic() + 3
-            order = hm._tracked_order(idx, oid)
-            if order is None:
-                order = InFlightOrder(
-                    client_order_id=oid, trading_pair=idx["pair"], trade_type=TradeType[idx["side"]],
-                    order_type=OrderType.LIMIT_MAKER if idx["is_maker"] else OrderType.MARKET,
-                    amount=idx["amount"], price=idx["price"], creation_timestamp=idx["ts"],
-                    position=PositionAction.CLOSE)
-                idx["tracked"] = order
-            await self._reconcile_native_order(idx["cn"], order)
+            await self._reconcile_native_order(idx["cn"], self._close_order_for_recovery(oid, idx))
         if not self._is_stop_triggered:
-            hm._try_settle(self.current_timestamp)
+            hm._try_settle(self.current_timestamp, background=True)
             for eid, info in list(hm._all_hedges().items()):
                 hm._balance_close(eid, info, self.current_timestamp)
+
+    def _close_order_for_recovery(self, oid, idx):
+        order = self._hedge_manager._tracked_order(idx, oid)
+        if order is None:
+            order = InFlightOrder(
+                client_order_id=oid, trading_pair=venue_pair(idx["cn"], idx["pair"]),
+                trade_type=TradeType[idx["side"]],
+                order_type=OrderType.LIMIT_MAKER if idx["is_maker"] else OrderType.MARKET,
+                amount=idx["amount"], price=idx["price"], creation_timestamp=idx["ts"],
+                position=PositionAction.CLOSE)
+            idx["tracked"] = order
+        return order
 
     def did_fill_order(self, event) -> None:
         """Route fills of HedgeManager's close orders into realized-PnL accounting.
@@ -522,6 +550,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 fee_quote=self._fill_fee_in_quote(event),
                 exchange_trade_id=getattr(event, "exchange_trade_id", None),
                 timestamp=getattr(event, "timestamp", self.current_timestamp),
+                trade_fee=getattr(event, "trade_fee", None),
             )
         except Exception as ex:
             self.logger().exception(f"[FILL-CAPTURE] {ex}")
@@ -538,7 +567,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         # Native OrderFailure also signals a transition to lost, not a confirmed rejection.
         try:
             self._hedge_manager.record_close_failure(
-                getattr(event, "order_id", None), self.current_timestamp
+                getattr(event, "order_id", None), self.current_timestamp, event=event
             )
         except Exception as ex:
             self.logger().exception(f"[CLOSE-FAIL-CAPTURE] {ex}")
@@ -570,6 +599,8 @@ class XEMMPerpTieredScanner(StrategyV2Base):
 
     def determine_executor_actions(self) -> List[ExecutorAction]:
         executor_actions: List[ExecutorAction] = []
+        attempted_pairs = set()
+        checks = getattr(self, "_entry_account_checks", {})
         now = self.current_timestamp
         hm = self._hedge_manager
         if hm.entry_halt_reason:
@@ -583,9 +614,17 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             self._risk_manager.trading_halted = True
             self._risk_manager.halt_reason = "pilot_time_limit"
         if self._risk_manager.trading_halted or not self.config.entries_enabled:
+            for check in checks.values():
+                check[2].cancel()
+            checks.clear()
             return [StopExecutorAction(executor_id=e.id, keep_position=True)
                     for e in self.get_all_executors() if not e.is_done
                     and getattr(getattr(e, "status", None), "name", "") == "RUNNING"]
+        if getattr(hm, "accounting_blocks_entry", False) is True:
+            for check in checks.values():
+                check[2].cancel()
+            checks.clear()
+            return []
 
         if now - self._last_scan_ts >= self.config.scan_interval:
             self._spread_engine.scan_and_rank_pairs(
@@ -692,9 +731,6 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 continue
             if self._pair_occupied(pair):
                 continue
-            if not self._pair_leverage_ready(pair):
-                self._log_entry_block(pair, "LEVERAGE_PENDING", now)
-                continue
             if not self._risk_manager.position_modes_ready() or self._hedge_manager.blocks_pair(pair):
                 continue
             if self.config.position_mode == PositionMode.ONEWAY and self._oneway_pair_busy(pair):
@@ -744,11 +780,19 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             # One cycle per pair in either exchange position mode.
             candidates = sorted(candidates, key=lambda item: item[0], reverse=True)[:1]
             for _, economic_side, layout, target_profit, weight, amount, projection in candidates:
+                attempted_pairs.add(pair)
+                attempt = (economic_side.name, layout["maker_connector"], layout["taker_connector"],
+                           layout["maker_side"].name, target_profit, weight, amount)
+                if not self._pair_leverage_ready(pair, attempt=attempt):
+                    self._log_entry_block(pair, "ACCOUNT_CHECK_PENDING_OR_BLOCKED", now)
+                    continue
                 action = self._build_executor_action(
                     pair, layout["mid_price"], layout["maker_side"], target_profit, weight, amount,
                     maker_connector=layout["maker_connector"], taker_connector=layout["taker_connector"],
                     economic_side=economic_side)
                 executor_actions.append(action)
+                if hasattr(self, "_entry_account_checks"):
+                    self._entry_account_checks.pop(pair, None)
                 self.logger().info(f"[ENTRY-QUOTE] {pair} eid={action.executor_config.id} "
                                    f"maker={layout['maker_connector']} side={layout['maker_side'].name} "
                                    f"amount={amount} zero_exit_basis_forecast={projection}")
@@ -757,6 +801,8 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 if self.config.position_mode == PositionMode.ONEWAY:
                     self._oneway_reservations[pair] = str(action.executor_config.id)
 
+        for pair in set(checks) - attempted_pairs:
+            checks.pop(pair)[2].cancel()
         return executor_actions
 
     def _log_unavailable_account_fees(self, pair, now):
@@ -778,7 +824,8 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 for cn in (self.config.maker_connector, self.config.taker_connector):
                     connector = self.connectors.get(cn)
                     accessor = getattr(connector, "account_fee_rates", None)
-                    cached = accessor(pair) if accessor else None
+                    native_pair = venue_pair(cn, pair)
+                    cached = accessor(native_pair) if accessor else None
                     if cached is None:
                         status = "not loaded or unsupported"
                     elif cached[2] > self.config.max_fee_age_sec:
@@ -787,12 +834,12 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                         status = f"loaded age={cached[2]:.1f}s"
                     diagnostic = getattr(connector, "account_fee_diagnostics", None)
                     if diagnostic:
-                        status += " " + diagnostic(pair)
+                        status += " " + diagnostic(native_pair)
                     fee_details.append(f"{cn}[{status}]")
                 details = " " + " ".join(fee_details)
             elif reason == "LEVERAGE_PENDING":
                 details = f" expected={self.config.leverage}x actual=" + ",".join(
-                    f"{cn}:{self.connectors[cn].get_leverage(pair)}x"
+                    f"{cn}:{self.connectors[cn].get_leverage(venue_pair(cn, pair))}x"
                     for cn in (self.config.maker_connector, self.config.taker_connector))
             self.logger().info(f"[ENTRY-BLOCK] {pair} {reason}{details}")
 
@@ -800,11 +847,13 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         """Full-cycle forecast assuming zero exit basis; convergence is not assured."""
         try:
             is_long = layout["maker_side"] == TradeType.BUY
+            maker_cn, taker_cn = layout["maker_connector"], layout["taker_connector"]
             maker_px = Decimal(str(self.market_data_provider.get_price_by_type(
-                layout["maker_connector"], pair, PriceType.BestBid if is_long else PriceType.BestAsk)))
-            depth = self.market_data_provider.get_order_book(layout["taker_connector"], pair).get_vwap_for_volume(
-                not is_long, float(amount))
-            taker_px = Decimal(str(depth.result_price))
+                maker_cn, venue_pair(maker_cn, pair), PriceType.BestBid if is_long else PriceType.BestAsk)))
+            maker_px *= quote_to_usdt(maker_cn, pair)
+            depth = self.market_data_provider.get_order_book(
+                taker_cn, venue_pair(taker_cn, pair)).get_vwap_for_volume(not is_long, float(amount))
+            taker_px = Decimal(str(depth.result_price)) * quote_to_usdt(taker_cn, pair)
             if (not maker_px.is_finite() or maker_px <= 0 or not taker_px.is_finite() or taker_px <= 0
                     or Decimal(str(depth.result_volume)) < amount):
                 return None
@@ -836,12 +885,77 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 or any(state["pair"] == pair for state in self._entry_reservations.values())
                 or any(self._hedge_manager._get_pos_size(cn, pair) != 0
                        for cn in (self.config.maker_connector, self.config.taker_connector))
-                or any(order.trading_pair == pair for connector in self.connectors.values()
+                or any(scanner_pair(cn, order.trading_pair) == pair for cn, connector in self.connectors.items()
                        for order in connector.in_flight_orders.values()))
 
-    def _pair_leverage_ready(self, pair):
-        return all(connector.get_leverage(pair) == self.config.leverage
-                   for connector in self.connectors.values())
+    def _pair_leverage_ready(self, pair, attempt=None):
+        supported = [(cn, connector) for cn, connector in self.connectors.items()
+                     if callable(getattr(type(connector), "entry_account_clear", None))]
+        if not supported:
+            return all(connector.get_leverage(venue_pair(cn, pair)) == self.config.leverage
+                       for cn, connector in self.connectors.items())
+        if any(connector.get_leverage(venue_pair(cn, pair)) != self.config.leverage
+               for cn, connector in self.connectors.items() if (cn, connector) not in supported):
+            return False
+        sessions = tuple(connector.private_connection_id for _, connector in supported)
+        if any(session is None or not connector.ready
+               for session, (_, connector) in zip(sessions, supported)):
+            check = self._entry_account_checks.pop(pair, None)
+            if check is not None:
+                check[2].cancel()
+            return False
+        now = time.monotonic()
+        # Consume this candidate's confirmation on the next scheduled tick.
+        # Every maker OPEN still takes its own fresh asynchronous account snapshot.
+        confirmation_ttl = max(1.0, getattr(getattr(self, "clock", None), "tick_size", 1.0))
+        check = self._entry_account_checks.get(pair)
+        if check is not None:
+            previous_sessions, started, task, *previous_attempt = check
+            if sessions != previous_sessions or previous_attempt != [attempt]:
+                task.cancel()
+                self._entry_account_checks.pop(pair, None)
+            elif not task.done():
+                return False
+            else:
+                self._entry_account_checks.pop(pair, None)
+                if not task.cancelled() and now - getattr(task, "confirmed_at", started) <= confirmation_ttl:
+                    return bool(task.result())
+        self._entry_account_checks[pair] = (
+            sessions, now, asyncio.create_task(self._check_entry_accounts(pair, supported)), attempt
+        )
+        return False
+
+    async def _check_entry_accounts(self, pair, connectors, expected_amounts=None):
+        try:
+            sessions = tuple(connector.private_connection_id for _, connector in connectors)
+            if any(session is None or not connector.ready
+                   for session, (_, connector) in zip(sessions, connectors)):
+                return False
+
+            async def check(cn, connector):
+                native_pair = venue_pair(cn, pair)
+                kwargs = {} if expected_amounts is None else {"expected_amount": expected_amounts[cn]}
+                if not await connector.entry_account_clear(
+                    native_pair, self.config.position_mode, self.config.margin_mode.upper(), self.config.leverage, **kwargs
+                ):
+                    return False
+                if not connector.is_leverage_confirmed(native_pair, self.config.leverage):
+                    await connector._execute_set_leverage(native_pair, self.config.leverage)
+                    return False  # Take a new private snapshot after the setting change.
+                return True
+
+            valid = all(await asyncio.wait_for(
+                asyncio.gather(*(check(cn, connector) for cn, connector in connectors)), timeout=25
+            ))
+            valid = valid and sessions == tuple(connector.private_connection_id for _, connector in connectors)
+            if valid:
+                asyncio.current_task().confirmed_at = time.monotonic()
+            return valid
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.logger().warning(f"[ENTRY-ACCOUNT] {pair} reconciliation failed", exc_info=True)
+            return False
 
     def _affordable_entry_amount(self, pair, layout, amount):
         # Pending submissions reserve BOTH venues. Serialize balance acknowledgements
@@ -853,12 +967,14 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         candidates = []
         for leg, side in (("maker", layout["maker_side"]),
                           ("taker", TradeType.SELL if layout["maker_side"] == TradeType.BUY else TradeType.BUY)):
-            connector = self.connectors[layout[leg + "_connector"]]
+            cn = layout[leg + "_connector"]
+            connector = self.connectors[cn]
+            native_pair = venue_pair(cn, pair)
             price = Decimal(str(self.market_data_provider.get_price_by_type(
-                layout[leg + "_connector"], pair, PriceType.BestAsk if side == TradeType.BUY else PriceType.BestBid)))
-            amount = min(amount, self.config.cycle_notional_cap_quote / price)
+                cn, native_pair, PriceType.BestAsk if side == TradeType.BUY else PriceType.BestBid)))
+            amount = min(amount, self.config.cycle_notional_cap_quote / (price * quote_to_usdt(cn, pair)))
             candidate = PerpetualOrderCandidate(
-                trading_pair=pair, is_maker=leg == "maker",
+                trading_pair=native_pair, is_maker=leg == "maker",
                 order_type=OrderType.LIMIT_MAKER if leg == "maker" else OrderType.MARKET,
                 order_side=side, amount=amount, price=price, leverage=Decimal(self.config.leverage),
                 position_close=False)
@@ -866,11 +982,11 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             amount = min(amount, adjusted.amount)
             candidates.append((connector, candidate))
         # A common amount must satisfy both lot grids, never round exposure up.
-        increments = [Decimal(str(connector.trading_rules[pair].min_base_amount_increment))
-                      for connector, _ in candidates]
+        increments = [Decimal(str(connector.trading_rules[candidate.trading_pair].min_base_amount_increment))
+                      for connector, candidate in candidates]
         amount = common_base_amount(amount, increments)
         for connector, candidate in candidates:
-            rule = connector.trading_rules[pair]
+            rule = connector.trading_rules[candidate.trading_pair]
             if amount < rule.min_order_size or amount * candidate.price < rule.min_notional_size:
                 return Decimal("0")
             candidate.amount = amount
@@ -916,7 +1032,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             return True
         if any(hm._get_pos_size(cn, pair) != 0 for cn in (self.config.maker_connector, self.config.taker_connector)):
             return True
-        if any(order.trading_pair == pair for connector in self.connectors.values()
+        if any(scanner_pair(cn, order.trading_pair) == pair for cn, connector in self.connectors.items()
                for order in getattr(connector, "in_flight_orders", {}).values()):
             return True
         if any(not e.is_done or (hm.executor_has_filled(e) and str(e.id) not in hm.closed_executor_ids)
@@ -979,12 +1095,15 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             if hedged_amount <= 0:
                 continue
             edge = Decimal(str(info.get("realized_entry_net_pct", "0") or "0"))
+            if not edge.is_finite():
+                continue
             if edge >= threshold:
                 continue
             pair = str(info.get("maker_trading_pair", ""))
             maker_connector = str(info.get("maker_connector", ""))
             if not pair or not maker_connector:
                 continue
+            pair = scanner_pair(maker_connector, pair)
             self._bad_resting_venues[(pair, maker_connector)] = now + cooldown
             other = (
                 self.config.taker_connector
@@ -1007,8 +1126,9 @@ class XEMMPerpTieredScanner(StrategyV2Base):
     def _get_executors_for_pair(self, trading_pair: str):
         return self.filter_executors(
             executors=self.get_all_executors(),
-            filter_func=lambda e: e.config.buying_market.trading_pair == trading_pair
-            or e.config.selling_market.trading_pair == trading_pair,
+            filter_func=lambda e: e.config.buying_market.trading_pair == venue_pair(
+                e.config.buying_market.connector_name, trading_pair)
+            or e.config.selling_market.trading_pair == venue_pair(e.config.selling_market.connector_name, trading_pair),
         )
 
     def _get_active_executors_for_pair(self, trading_pair: str):
@@ -1103,12 +1223,9 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         maker_connector = maker_connector or self.config.maker_connector
         taker_connector = taker_connector or self.config.taker_connector
 
-        if maker_side == TradeType.BUY:
-            buying = ConnectorPair(connector_name=maker_connector, trading_pair=pair)
-            selling = ConnectorPair(connector_name=taker_connector, trading_pair=pair)
-        else:
-            buying = ConnectorPair(connector_name=taker_connector, trading_pair=pair)
-            selling = ConnectorPair(connector_name=maker_connector, trading_pair=pair)
+        maker = ConnectorPair(connector_name=maker_connector, trading_pair=venue_pair(maker_connector, pair))
+        taker = ConnectorPair(connector_name=taker_connector, trading_pair=venue_pair(taker_connector, pair))
+        buying, selling = (maker, taker) if maker_side == TradeType.BUY else (taker, maker)
 
         exec_config = XEMMExecutorConfig(
             timestamp=float(self.current_timestamp),
@@ -1131,7 +1248,8 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         missing_markets = [connector for connector in self.connectors.values() if connector not in active_markets]
         if missing_markets:
             self.add_markets(missing_markets)
-        for task in (self._ob_subscribe_task, self._close_reconcile_task):
+        for task in (self._ob_subscribe_task, self._close_reconcile_task,
+                     *(check[2] for check in self._entry_account_checks.values())):
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -1200,10 +1318,22 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         def now():
             return tick_origin + time.monotonic() - started
 
+        account_wide = hm.config.flatten_external_positions_on_stop
+        managed_ids = set(hm.close_order_index)
+        for executors in self.executor_orchestrator.active_executors.values():
+            for executor in executors:
+                if isinstance(executor, PerpXEMMExecutor) and str(executor.config.id) not in hm.closed_executor_ids:
+                    managed_ids.update(executor._maker_orders)
+                    managed_ids.update(executor._hedge_orders)
         waiting = {}
         last_reconcile = {}
+        for oid, idx in hm.close_order_index.items():
+            if not idx["terminal"] or hm._order_reserved(oid, idx) > 0:
+                waiting[(idx["cn"], oid)] = self._close_order_for_recovery(oid, idx)
         for cn, connector in self.connectors.items():
             for oid, order in list(getattr(connector, "in_flight_orders", {}).items()):
+                if not account_wide and oid not in managed_ids:
+                    continue
                 waiting[(cn, oid)] = order
                 if oid in hm.close_order_index:
                     hm.close_order_index[oid]["tracked"] = order
@@ -1227,8 +1357,10 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                 tracked = (tracker.all_fillable_orders.get(oid) if tracker is not None else None) or original
                 lost = tracker is not None and oid in tracker.lost_orders
                 event = self._terminal_order_events.get(oid)
-                if (tracked is not None and tracked.is_done and not lost
-                        or event in ("CANCELED", "FAILED", "FILLED") and not lost):
+                close_idx = hm.close_order_index.get(oid, {})
+                uncertain = close_idx.get("status_uncertain") and not close_idx.get("rest_terminal_confirmed")
+                if not lost and not uncertain and (event in ("CANCELED", "FAILED", "FILLED")
+                        or tracked is not None and tracked.is_done and not getattr(tracked, "is_failure", False)):
                     waiting.pop((cn, oid))
                 elif tracked is not None and tracked.order_type.is_limit_type():
                     connector.cancel(tracked.trading_pair, oid)
@@ -1266,21 +1398,28 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                         if tracked is None or not await self._reconcile_native_order(cn, tracked):
                             self.logger().error(f"[STOP_INCOMPLETE] Entry child {oid} is unresolved")
                             return
+                        executor._resolve_uncertain_order(oid)
                 await executor.control_shutdown_process()
         # A cancellation can overtake a fill notification. Recover its fills
         # before comparing managed quantities to the refreshed positions.
         for oid, idx in list(hm.close_order_index.items()):
             tracked = hm._tracked_order(idx, oid)
-            if tracked is not None and idx["terminal"]:
-                await self._reconcile_native_order(idx["cn"], tracked)
+            if tracked is not None and idx["terminal"] and not idx.get("rest_terminal_confirmed"):
+                deadline = time.monotonic() + FLATTEN_ROUND_TIMEOUT_S
+                while not await self._reconcile_native_order(idx["cn"], tracked):
+                    if time.monotonic() >= deadline:
+                        self.logger().error(f"[STOP_INCOMPLETE] Close {oid} fills remain unresolved")
+                        return
+                    await asyncio.sleep(FLATTEN_POLL_INTERVAL_S)
         self.update_executors_info()
         hm.register_completed_hedges(self.get_all_executors(), now())
-        hm._try_settle(now())
+        hm._try_settle(now(), background=True)
         managed = {}
         for eid, info in hm._all_hedges().items():
             maker_side, taker_side, _, _ = hm._position_layout(info)
             for leg, side in (("maker", maker_side), ("taker", taker_side)):
-                key = (info[leg + "_cn"], info["pair"], side)
+                cn = info[leg + "_cn"]
+                key = (cn, venue_pair(cn, info["pair"]), side)
                 managed[key] = managed.get(key, Decimal("0")) + hm._remaining_leg_size(eid, info, leg)
         external = {}
         actual = {}
@@ -1288,7 +1427,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             key = (cn, pair, "LONG" if amount > 0 else "SHORT")
             actual[key] = abs(amount)
             leftover = abs(amount) - managed.get(key, Decimal("0"))
-            if leftover > 0:
+            if account_wide and leftover > 0:
                 external[key] = dict(target=leftover, entry=entry, orders={})
         if any(actual.get(key, Decimal("0")) < amount for key, amount in managed.items()):
             self.logger().error("[STOP_INCOMPLETE] Native positions disagree with captured fills; reconcile manually. "
@@ -1320,11 +1459,13 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                             pending = True
                             continue
                         state["orders"][oid] = tracked
-                        if not tracked.is_done and time.monotonic() - last_reconcile.get((cn, oid), 0) >= 3:
+                        terminal = (self._terminal_order_events.get(oid) in ("CANCELED", "FILLED", "FAILED")
+                                    or tracked.is_done and not tracked.is_failure and oid not in tracker.lost_orders)
+                        if not terminal and time.monotonic() - last_reconcile.get((cn, oid), 0) >= 3:
                             last_reconcile[(cn, oid)] = time.monotonic()
-                            await self._reconcile_native_order(cn, tracked)
+                            terminal = await self._reconcile_native_order(cn, tracked)
                         filled += tracked.executed_amount_base
-                        pending |= not tracked.is_done or oid in tracker.lost_orders
+                        pending |= not terminal
                     remaining = max(Decimal("0"), state["target"] - filled)
                     if remaining > 0 and not pending:
                         amount = remaining if side == "LONG" else -remaining
@@ -1333,11 +1474,30 @@ class XEMMPerpTieredScanner(StrategyV2Base):
                             state["orders"][oid] = tracker.all_fillable_orders.get(oid)
                             pending = True
                     external_done &= remaining == 0 and not pending
-                if external_done and not hm._all_hedges():
+                managed_closed = all(
+                    not hm._live_orders(eid) and all(
+                        hm._remaining_leg_size(eid, info, leg) == 0 for leg in ("maker", "taker"))
+                    for eid, info in hm._all_hedges().items()
+                )
+                if external_done and managed_closed:
                     for connector in self.connectors.values():
                         await connector._update_positions()
-                    if not self._collect_open_positions():
-                        self.logger().info("[STOP-FLATTEN] All positions flat; close fills reconciled.")
+                    if not account_wide or not self._collect_open_positions():
+                        try:
+                            await hm.save_accounting_on_stop()
+                        except Exception:
+                            self.logger().exception("[STOP_INCOMPLETE] Ledger write failed; accounting still pending.")
+                            await asyncio.sleep(FLATTEN_POLL_INTERVAL_S)
+                            continue
+                        if hm.has_unrecoverable_close_fees:
+                            self.logger().error("[STOP_INCOMPLETE] Actual close fee details still require reconciliation.")
+                            await asyncio.sleep(FLATTEN_POLL_INTERVAL_S)
+                            continue
+                        if hm._all_hedges():
+                            self.logger().warning("[STOP-ACCOUNTING-PENDING] Quantities closed; native fills saved "
+                                                  "in the strategy database for valuation after FX recovery.")
+                        else:
+                            self.logger().info("[STOP-FLATTEN] Quantities closed and financial accounting completed.")
                         return
                 await asyncio.sleep(FLATTEN_POLL_INTERVAL_S)
             self.logger().warning(f"[STOP-FLATTEN] Round {round_num + 1}: awaiting confirmed residuals")
@@ -1348,6 +1508,14 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         connector = self.connectors[cn]
         temporary_listeners = []
         try:
+            orchestrator = getattr(self, "executor_orchestrator", None)
+            for executors in getattr(orchestrator, "active_executors", {}).values():
+                for executor in executors:
+                    if (isinstance(executor, PerpXEMMExecutor) and executor.is_closed
+                            and (order.client_order_id in executor._maker_orders
+                                 or order.client_order_id in executor._hedge_orders)):
+                        executor.register_events()
+                        temporary_listeners.append(executor)
             update = await asyncio.wait_for(connector._request_order_status(tracked_order=order), timeout=3)
             if (update.client_order_id != order.client_order_id or update.exchange_order_id is None
                     or str(update.exchange_order_id).upper() in ("", "UNKNOWN")):
@@ -1357,20 +1525,18 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             order.update_exchange_order_id(str(update.exchange_order_id))
             fills = await asyncio.wait_for(connector._all_trade_updates_for_order(order=order), timeout=3)
             tracker = connector._order_tracker
-            orchestrator = getattr(self, "executor_orchestrator", None)
-            for executors in getattr(orchestrator, "active_executors", {}).values():
-                for executor in executors:
-                    if (isinstance(executor, PerpXEMMExecutor) and executor.is_closed
-                            and (order.client_order_id in executor._maker_orders
-                                 or order.client_order_id in executor._hedge_orders)):
-                        executor.register_events()
-                        temporary_listeners.append(executor)
-            if order.client_order_id not in tracker.all_fillable_orders:
+            oid = order.client_order_id
+            was_lost = oid in tracker.lost_orders
+            terminal = update.new_state.name in ("CANCELED", "FILLED", "FAILED")
+            if not was_lost and (oid not in tracker.all_fillable_orders or not terminal):
                 # The saved native object may have outlived the terminal-order cache.
                 tracker.start_tracking_order(order)
             for fill in fills:
                 tracker.process_trade_update(fill)
-            was_lost = order.client_order_id in tracker.lost_orders
+            expected = (update.misc_updates or {}).get("executed_amount_base")
+            if terminal and ((expected is not None and order.executed_amount_base < Decimal(str(expected)))
+                             or update.new_state.name == "FILLED" and order.executed_amount_base < order.amount):
+                return False
             if was_lost:
                 # Native lost-order handling removes terminal records without
                 # updating the saved object. The REST response is authoritative.
@@ -1379,13 +1545,13 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             idx = self._hedge_manager.close_order_index.get(order.client_order_id)
             if idx is not None:
                 idx["tracked"] = order
-                idx["rest_terminal_confirmed"] = order.is_done
-                if not order.is_done:
+                idx["rest_terminal_confirmed"] = terminal
+                if not terminal:
                     idx.pop("cancel_requested", None)
                 self._hedge_manager._reconcile_close_orders(self.current_timestamp)
-            if order.is_done:
+            if terminal:
                 self._terminal_order_events[order.client_order_id] = update.new_state.name
-            return order.is_done
+            return terminal
         except Exception:
             self.logger().exception(f"[ORDER-RECONCILE] {cn} native status/fills unresolved")
             return False
@@ -1492,6 +1658,11 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         lines.append(
             f"  Per pair: ${per_pair:.2f} (BUY ${per_side:.2f} + SELL ${per_side:.2f})"
         )
+        positions = self._collect_open_positions()
+        if positions:
+            lines.append("  Open positions")
+            for cn, pair, amount, entry in positions:
+                lines.append(f"    {cn} {pair} {amount:+f} @ {entry:f}")
         lines.append(
             f"  Discovery: auto={self.config.auto_discover_pairs} | "
             f"Total={len(self._all_discovered_pairs)} pairs "
@@ -1631,12 +1802,13 @@ class XEMMPerpTieredScanner(StrategyV2Base):
         # real round-trip PnL rebuilt from actual close fills (fees included); the
         # open line is the same valid liquidation snapshot used by exit decisions. The drawdown
         # halt is fed realized+unrealized, not the entry spread.
-        locked_entry = rm.realized_pnl_quote(self.get_all_executors())
+        locked_entry = rm.realized_pnl_quote(all_execs)
+        locked_entry_text = f"{locked_entry:+.4f}" if locked_entry.is_finite() else "N/A (FX unavailable)"
         n_closed = hm.realized_hedge_count
         n_open = len(hm.completed_hedges) + len(hm.settling) + len(hm.active_entries)
         lines.append("\n  PnL (honest accounting):")
         lines.append(
-            f"    Realized (closed hedges)  : {float(realized):+.4f} USDT  "
+            f"    Realized (FX at settlement): {float(realized):+.4f} USDT  "
             f"over {n_closed} hedges  [round-trip, fees incl.]"
         )
         lines.append(
@@ -1647,8 +1819,7 @@ class XEMMPerpTieredScanner(StrategyV2Base):
             f"    = Equity PnL              : {equity_text} USDT  (drives DD halt)"
         )
         lines.append(
-            f"    Locked entry spread (info): {float(locked_entry):+.4f} USDT  "
-            f"[NOT profit - entry leg only, ignores close]"
+            f"    Locked entry spread (info): {locked_entry_text}  [USDT, entry legs]"
         )
 
         for eid, info in {**hm.active_entries, **hm._all_hedges()}.items():
