@@ -1,12 +1,39 @@
 import time
 from typing import Any, Dict, Optional
 
+import aiohttp
+
 from hummingbot.connector.derivative.lighter_perpetual import lighter_perpetual_constants as CONSTANTS
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.connections.data_types import RESTRequest
+from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
+from hummingbot.core.web_assistant.connections.ws_connection import WSConnection
 from hummingbot.core.web_assistant.rest_pre_processors import RESTPreProcessorBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+
+
+class _IsolatedConnectionsFactory:
+    """Loop-local aiohttp session for one-shot Lighter snapshots (safe from discovery threads)."""
+
+    def __init__(self):
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    async def get_rest_connection(self) -> RESTConnection:
+        return RESTConnection(aiohttp_client_session=await self._get_session())
+
+    async def get_ws_connection(self) -> WSConnection:
+        return WSConnection(aiohttp_client_session=await self._get_session())
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
 
 
 class LighterRESTPreProcessor(RESTPreProcessorBase):
@@ -47,6 +74,14 @@ def build_api_factory(
         throttler=throttler,
         rest_pre_processors=[LighterRESTPreProcessor()],
         auth=auth,
+    )
+
+
+def build_snapshot_api_factory() -> WebAssistantsFactory:
+    return WebAssistantsFactory(
+        throttler=create_throttler(),
+        rest_pre_processors=[LighterRESTPreProcessor()],
+        connections_factory=_IsolatedConnectionsFactory(),
     )
 
 

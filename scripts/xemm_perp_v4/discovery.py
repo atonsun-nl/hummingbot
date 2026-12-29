@@ -383,7 +383,21 @@ async def _async_prescan_spreads_and_volumes(
         from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 
         rate = RateOracle.get_instance().get_fresh_pair_rate("USDC-USDT", 120)
-        return float(rate) if rate is not None else None
+        if rate is not None:
+            return float(rate)
+        # RateOracle is not started yet during init_markets; fetch public FX once.
+        book = await _aiohttp_get_json(
+            session, "https://api.binance.com/api/v3/ticker/bookTicker?symbol=USDCUSDT"
+        )
+        if isinstance(book, dict):
+            try:
+                bid = float(book.get("bidPrice", 0) or 0)
+                ask = float(book.get("askPrice", 0) or 0)
+                if bid > 0 and ask > 0:
+                    return (bid + ask) / 2
+            except (TypeError, ValueError):
+                pass
+        return None
 
     maker_tickers, taker_tickers, conversion_rate = await asyncio.gather(
         fetch_tickers(maker_connector), fetch_tickers(taker_connector), fetch_conversion_rate(),
