@@ -1163,7 +1163,7 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
         self.assertEqual(CONSTANTS.PING_PATH_URL, self.exchange.check_network_request_path)
         self.assertFalse(self.exchange.is_cancel_request_in_exchange_synchronous)
         self.assertTrue(self.exchange.is_trading_required)
-        self.assertEqual(120, self.exchange.funding_fee_poll_interval)
+        self.assertEqual(3600, self.exchange.funding_fee_poll_interval)
         self.assertIsNotNone(self.exchange.authenticator)
 
     def test_lighter_supported_position_modes(self):
@@ -1623,5 +1623,6 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
 
     def test_polling_and_network_check_intervals(self):
         self.assertEqual(300, self.exchange.TRADING_FEES_INTERVAL)
+        self.assertEqual(3600, self.exchange.funding_fee_poll_interval)
         self.assertEqual(30.0, self.exchange.check_network_interval)
         self.assertEqual(20.0, self.exchange.check_network_timeout)

@@ -152,7 +152,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
 
     @property
     def funding_fee_poll_interval(self) -> int:
-        return 120
+        return 3600
 
     async def _make_network_check_request(self):
         await self._api_get(path_url=self.check_network_request_path)
