@@ -3,6 +3,8 @@ import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+import aiohttp
+
 from hummingbot.connector.derivative.lighter_perpetual import (
     lighter_perpetual_constants as CONSTANTS,
     lighter_perpetual_web_utils as web_utils,
@@ -13,6 +15,8 @@ from hummingbot.core.data_type.funding_info import FundingInfo, FundingInfoUpdat
 from hummingbot.core.data_type.order_book_message import OrderBookMessage
 from hummingbot.core.data_type.perpetual_api_order_book_data_source import PerpetualAPIOrderBookDataSource
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest
+from hummingbot.core.web_assistant.connections.rest_connection import RESTConnection
+from hummingbot.core.web_assistant.connections.ws_connection import WSConnection
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 from hummingbot.logger import HummingbotLogger
@@ -23,12 +27,43 @@ if TYPE_CHECKING:
     )
 
 
+class _IsolatedConnectionsFactory:
+    """Loop-local aiohttp session for one-shot Lighter snapshots (safe from discovery threads)."""
+
+    def __init__(self):
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    async def get_rest_connection(self) -> RESTConnection:
+        return RESTConnection(aiohttp_client_session=await self._get_session())
+
+    async def get_ws_connection(self) -> WSConnection:
+        return WSConnection(aiohttp_client_session=await self._get_session())
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+
 class LighterPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
     _logger: Optional[HummingbotLogger] = None
 
     @classmethod
+    def _build_snapshot_api_factory(cls) -> WebAssistantsFactory:
+        return WebAssistantsFactory(
+            throttler=web_utils.create_throttler(),
+            rest_pre_processors=[web_utils.LighterRESTPreProcessor()],
+            connections_factory=_IsolatedConnectionsFactory(),
+        )
+
+    @classmethod
     async def market_metadata_snapshot(cls, domain: str):
-        async with web_utils.build_api_factory() as factory:
+        async with cls._build_snapshot_api_factory() as factory:
             rest = await factory.get_rest_assistant()
             data = await rest.execute_request(
                 url=web_utils.public_rest_url(CONSTANTS.ORDER_BOOK_DETAILS_PATH_URL, domain),
@@ -45,7 +80,7 @@ class LighterPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         if not market_ids:
             return {}
         stats = {}
-        async with web_utils.build_api_factory() as factory:
+        async with cls._build_snapshot_api_factory() as factory:
             ws = await factory.get_ws_assistant()
             try:
                 async with asyncio.timeout(5):

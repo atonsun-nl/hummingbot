@@ -1563,3 +1563,21 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
                 [repr(limit) for limit in CONSTANTS.generate_account_limit("Standard")],
             )
             self.assertIsNotNone(await factory.get_rest_assistant())
+
+    async def test_snapshot_api_factory_does_not_share_or_close_global_connections(self):
+        from hummingbot.connector.derivative.lighter_perpetual.lighter_perpetual_api_order_book_data_source import (
+            LighterPerpetualAPIOrderBookDataSource,
+        )
+        from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
+
+        global_factory = ConnectionsFactory()
+        sentinel = object()
+        prev_shared = global_factory._shared_client
+        global_factory._shared_client = sentinel
+        try:
+            async with LighterPerpetualAPIOrderBookDataSource._build_snapshot_api_factory() as factory:
+                rest = await factory.get_rest_assistant()
+                self.assertIsNot(rest._connection._client_session, sentinel)
+            self.assertIs(global_factory._shared_client, sentinel)
+        finally:
+            global_factory._shared_client = prev_shared
