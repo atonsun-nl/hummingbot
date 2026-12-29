@@ -52,7 +52,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
 
     SHORT_POLL_INTERVAL = 5.0
     LONG_POLL_INTERVAL = 60.0
-    TRADING_FEES_INTERVAL = 60
+    TRADING_FEES_INTERVAL = 300
 
     def __init__(
         self,
@@ -93,6 +93,8 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         self._real_time_balance_update = False
         self._signer_client = self._create_signer_client() if trading_required and self._account_index is not None else None
         super().__init__(balance_asset_limit, rate_limits_share_pct)
+        self.check_network_interval = 30.0
+        self.check_network_timeout = 20.0
 
     @property
     def account_index(self) -> int:
@@ -272,7 +274,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
 
     async def _status_polling_loop_fetch_updates(self):
         await self._ensure_account_ready()
-        await safe_gather(self._update_order_status(), self._update_balances(), self._update_positions())
+        await safe_gather(self._update_order_status(), self._update_balances_and_positions())
 
     async def _update_order_status(self):
         try:
@@ -553,10 +555,7 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
                           "executed_amount_base": str(self._safe_decimal(order_data.get("filled_base_amount")))},
         )
 
-    async def _update_balances(self):
-        local_asset_names = set(self._account_balances.keys())
-        remote_asset_names = set()
-
+    async def _fetch_account_snapshot(self) -> Dict[str, Any]:
         account_response = await self._api_get(
             path_url=CONSTANTS.BALANCE_PATH_URL,
             params=self._account_lookup_params(),
@@ -565,6 +564,12 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             account_response, account_index=self._account_index, l1_address=self._l1_address
         )
         self._set_account_index_from_account(account)
+        return account
+
+    def _apply_account_balances(self, account: Dict[str, Any]):
+        local_asset_names = set(self._account_balances.keys())
+        remote_asset_names = set()
+
         available = self._safe_decimal(account.get("available_balance", "0"))
 
         for asset in account.get("assets", []):
@@ -585,6 +590,29 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
         for asset_name in local_asset_names.difference(remote_asset_names):
             del self._account_balances[asset_name]
             del self._account_available_balances[asset_name]
+
+    def _apply_account_positions(self, account: Dict[str, Any]):
+        active_position_keys = set()
+        for raw_position in account.get("positions", []):
+            position = self._parse_position(raw_position)
+            if position is None:
+                continue
+            pos_key = self._perpetual_trading.position_key(position.trading_pair, position.position_side)
+            active_position_keys.add(pos_key)
+            self._perpetual_trading.set_position(pos_key, position)
+
+        for position_key in list(self._perpetual_trading.account_positions.keys()):
+            if position_key not in active_position_keys:
+                self._perpetual_trading.remove_position(position_key)
+
+    async def _update_balances_and_positions(self):
+        account = await self._fetch_account_snapshot()
+        self._apply_account_balances(account)
+        self._apply_account_positions(account)
+
+    async def _update_balances(self):
+        account = await self._fetch_account_snapshot()
+        self._apply_account_balances(account)
 
     def _schedule_balance_refresh(self):
         # Trigger an out-of-band `_update_balances` REST call. Single-flight: if a
@@ -663,27 +691,8 @@ class LighterPerpetualDerivative(PerpetualDerivativePyBase):
             raise
 
     async def _update_positions(self):
-        account_response = await self._api_get(
-            path_url=CONSTANTS.BALANCE_PATH_URL,
-            params=self._account_lookup_params(),
-        )
-        account = extract_account_snapshot(
-            account_response, account_index=self._account_index, l1_address=self._l1_address
-        )
-        self._set_account_index_from_account(account)
-
-        active_position_keys = set()
-        for raw_position in account.get("positions", []):
-            position = self._parse_position(raw_position)
-            if position is None:
-                continue
-            pos_key = self._perpetual_trading.position_key(position.trading_pair, position.position_side)
-            active_position_keys.add(pos_key)
-            self._perpetual_trading.set_position(pos_key, position)
-
-        for position_key in list(self._perpetual_trading.account_positions.keys()):
-            if position_key not in active_position_keys:
-                self._perpetual_trading.remove_position(position_key)
+        account = await self._fetch_account_snapshot()
+        self._apply_account_positions(account)
 
     async def _trading_pair_position_mode_set(self, mode: PositionMode, trading_pair: str) -> Tuple[bool, str]:
         if mode is PositionMode.ONEWAY:

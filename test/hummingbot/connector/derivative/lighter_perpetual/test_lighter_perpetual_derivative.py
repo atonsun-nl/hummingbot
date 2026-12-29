@@ -1581,3 +1581,47 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
             self.assertIs(global_factory._shared_client, sentinel)
         finally:
             global_factory._shared_client = prev_shared
+
+    async def test_status_polling_fetches_account_once_for_balances_and_positions(self):
+        self.exchange._ensure_account_ready = AsyncMock()
+        self.exchange._update_order_status = AsyncMock()
+        self.exchange._api_get = AsyncMock(
+            return_value={
+                "accounts": [
+                    {
+                        "index": self.ACCOUNT_INDEX,
+                        "available_balance": "80",
+                        "assets": [
+                            {"symbol": "USDC", "margin_balance": "100", "locked_balance": "20"}
+                        ],
+                        "positions": [
+                            {
+                                "market_id": 1,
+                                "symbol": "ETH",
+                                "sign": "1",
+                                "position": "2",
+                                "avg_entry_price": "2500",
+                                "unrealized_pnl": "12.5",
+                                "initial_margin_fraction": "10.00",
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        await self.exchange._status_polling_loop_fetch_updates()
+        self.exchange._update_order_status.assert_awaited_once()
+        self.exchange._api_get.assert_awaited_once_with(
+            path_url=CONSTANTS.BALANCE_PATH_URL,
+            params=self.exchange._account_lookup_params(),
+        )
+        self.assertEqual(Decimal("100"), self.exchange._account_balances[self.quote_asset])
+        self.assertEqual(Decimal("80"), self.exchange._account_available_balances[self.quote_asset])
+        pos_key = self.exchange._perpetual_trading.position_key(self.trading_pair, PositionSide.LONG)
+        self.assertIn(pos_key, self.exchange._perpetual_trading.account_positions)
+        self.assertEqual(Decimal("2"), self.exchange._perpetual_trading.account_positions[pos_key].amount)
+
+    def test_polling_and_network_check_intervals(self):
+        self.assertEqual(300, self.exchange.TRADING_FEES_INTERVAL)
+        self.assertEqual(30.0, self.exchange.check_network_interval)
+        self.assertEqual(20.0, self.exchange.check_network_timeout)
