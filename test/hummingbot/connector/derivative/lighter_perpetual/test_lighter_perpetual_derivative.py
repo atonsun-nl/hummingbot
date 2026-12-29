@@ -1555,3 +1555,11 @@ class LighterPerpetualDerivativeTests(AbstractPerpetualDerivativeTests.Perpetual
         self.exchange._schedule_balance_refresh()
         self.assertIsNot(self.exchange._balance_refresh_task, first_task)
         await self.exchange._balance_refresh_task
+
+    async def test_build_api_factory_uses_default_rate_limits(self):
+        async with web_utils.build_api_factory() as factory:
+            self.assertEqual(
+                [repr(limit) for limit in CONSTANTS.RATE_LIMITS],
+                [repr(limit) for limit in CONSTANTS.generate_account_limit("Standard")],
+            )
+            self.assertIsNotNone(await factory.get_rest_assistant())

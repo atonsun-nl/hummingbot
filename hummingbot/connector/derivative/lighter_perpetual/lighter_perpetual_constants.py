@@ -327,6 +327,9 @@ def generate_account_limit(account_type: str, staked_lit: int = 0) -> List[RateL
     ]
 
 
+RATE_LIMITS = generate_account_limit("Standard")
+
+
 BROKER_ID = "HBOT"
 MAX_ORDER_ID_LEN = 19
 MARKET_ORDER_SLIPPAGE = Decimal(str(DEFAULT_MARKET_ORDER_SLIPPAGE))
