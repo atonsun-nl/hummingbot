@@ -179,20 +179,25 @@ def _worst_case_accumulation_exposure(
     return max(abs(actual + buy * mid), abs(actual - sell * mid))
 
 
-def _grid_rebuild_required(previous: Optional[GridGeometry], current: GridGeometry) -> bool:
+def _grid_rebuild_required(
+    previous: Optional[GridGeometry],
+    current: GridGeometry,
+    atr_fraction: Decimal = Decimal("0.5"),
+    price_change: Decimal = Decimal("0.15"),
+) -> bool:
     if previous is None:
         return False
     if previous.direction != current.direction:
         return True
     atr_distance = current.execution_mid * current.natr
-    if atr_distance > ZERO and abs(current.execution_mid - previous.execution_mid) > Decimal("0.5") * atr_distance:
+    if atr_distance > ZERO and abs(current.execution_mid - previous.execution_mid) > atr_fraction * atr_distance:
         return True
     for old, new in (
         (previous.start_price, current.start_price),
         (previous.end_price, current.end_price),
         (previous.limit_price, current.limit_price),
     ):
-        if old <= ZERO or abs(new - old) / old > Decimal("0.15"):
+        if old <= ZERO or abs(new - old) / old > price_change:
             return True
     return False
 
@@ -217,7 +222,7 @@ def _signed_quote_levels(
         return []
     buy_skew = _clamp((max_pct - signed_pct) / width, config.min_skew, ONE)
     sell_skew = _clamp((signed_pct - min_pct) / width, config.min_skew, ONE)
-    base_spread = max(open_fee + close_fee + config.execution_edge_buffer, Decimal("0.35") * natr)
+    base_spread = max(open_fee + close_fee + config.execution_edge_buffer, config.natr_spread_fraction * natr)
     weights_total = sum(config.buy_amounts_pct) + sum(config.sell_amounts_pct)
     if signed_base < ZERO:
         remaining_buy = abs(signed_base)
@@ -531,7 +536,12 @@ def run_backtest(
                     price_tick,
                     amount_step,
                 )
-                rebuild = _grid_rebuild_required(last_grid_geometry, geometry)
+                rebuild = _grid_rebuild_required(
+                    last_grid_geometry,
+                    geometry,
+                    config.grid_rebuild_atr_fraction,
+                    config.grid_rebuild_price_change,
+                )
                 has_pending_grid = any(item.get("domain") == "GRID" for item in pending)
                 if quotes and (not has_pending_grid or rebuild):
                     if rebuild:

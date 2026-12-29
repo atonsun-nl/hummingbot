@@ -92,7 +92,13 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         if not bool(self._trading_rules):
             resp = await self._request_trading_rules_info()
             for rule in resp["data"]:
-                self._trading_rules[rule["instId"]] = float(rule["ctVal"])
+                ct_val = rule.get("ctVal", "")
+                if ct_val in (None, ""):
+                    continue
+                try:
+                    self._trading_rules[rule["instId"]] = float(ct_val)
+                except (TypeError, ValueError):
+                    continue
         return self._trading_rules
 
     async def _request_trading_rules_info(self) -> Dict[str, Any]:

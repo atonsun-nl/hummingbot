@@ -174,6 +174,35 @@ class AncientFinchCoreConfig(BaseModel):
     trend_lookback: int = 12
     trend_threshold: Decimal = Field(default=Decimal("0.20"))
     trend_confirm_bars: int = 2
+    trend_asymmetry_weight: Decimal = Field(default=Decimal("0.60"))
+    trend_efficiency_weight: Decimal = Field(default=Decimal("0.40"))
+    natr_spread_fraction: Decimal = Field(default=Decimal("0.35"))
+    grid_depth_z_slope: Decimal = Field(default=Decimal("0.25"))
+    grid_depth_min: Decimal = Field(default=Decimal("1"))
+    grid_depth_max: Decimal = Field(default=Decimal("1.75"))
+    grid_min_spread_ticks: Decimal = Field(default=Decimal("2"))
+    grid_min_spread_atr: Decimal = Field(default=Decimal("0.5"))
+    grid_take_profit_atr: Decimal = Field(default=Decimal("0.75"))
+    grid_near_atr: Decimal = Field(default=Decimal("0.35"))
+    grid_far_atr: Decimal = Field(default=Decimal("3.0"))
+    grid_stop_atr: Decimal = Field(default=Decimal("4.5"))
+    grid_rebuild_atr_fraction: Decimal = Field(default=Decimal("0.5"))
+    grid_rebuild_price_change: Decimal = Field(default=Decimal("0.15"))
+    markout_weight_1s: Decimal = Field(default=Decimal("0.10"))
+    markout_weight_5s: Decimal = Field(default=Decimal("0.40"))
+    markout_weight_15s: Decimal = Field(default=Decimal("0.30"))
+    markout_weight_30s: Decimal = Field(default=Decimal("0.20"))
+    markout_alpha: Decimal = Field(default=Decimal("0.10"))
+    markout_deadzone: Decimal = Field(default=Decimal("2"))
+    markout_spread_slope: Decimal = Field(default=Decimal("5"))
+    markout_size_slope: Decimal = Field(default=Decimal("10"))
+    markout_cooldown_slope: Decimal = Field(default=Decimal("5"))
+    markout_spread_min: Decimal = Field(default=Decimal("1"))
+    markout_spread_max: Decimal = Field(default=Decimal("2"))
+    markout_size_min: Decimal = Field(default=Decimal("0.25"))
+    markout_size_max: Decimal = Field(default=Decimal("1"))
+    markout_cooldown_min: Decimal = Field(default=Decimal("1"))
+    markout_cooldown_max: Decimal = Field(default=Decimal("3"))
     bb_length: int = 20
     bb_std: Decimal = Field(default=Decimal("2"))
 
@@ -366,6 +395,52 @@ class AncientFinchCoreConfig(BaseModel):
             raise ValueError("high_exit_rank must be < high_enter_rank")
         if not (Decimal("0") < self.trend_threshold <= Decimal("1")):
             raise ValueError("trend_threshold must be in (0, 1]")
+        package_coefficients = (
+            self.trend_asymmetry_weight,
+            self.trend_efficiency_weight,
+            self.natr_spread_fraction,
+            self.grid_depth_z_slope,
+            self.grid_depth_min,
+            self.grid_depth_max,
+            self.grid_min_spread_ticks,
+            self.grid_min_spread_atr,
+            self.grid_take_profit_atr,
+            self.grid_near_atr,
+            self.grid_far_atr,
+            self.grid_stop_atr,
+            self.grid_rebuild_atr_fraction,
+            self.grid_rebuild_price_change,
+            self.markout_weight_1s,
+            self.markout_weight_5s,
+            self.markout_weight_15s,
+            self.markout_weight_30s,
+            self.markout_alpha,
+            self.markout_deadzone,
+            self.markout_spread_slope,
+            self.markout_size_slope,
+            self.markout_cooldown_slope,
+            self.markout_spread_min,
+            self.markout_spread_max,
+            self.markout_size_min,
+            self.markout_size_max,
+            self.markout_cooldown_min,
+            self.markout_cooldown_max,
+        )
+        if any(value < 0 or not value.is_finite() for value in package_coefficients):
+            raise ValueError("package coefficients must be finite and non-negative")
+        if self.trend_asymmetry_weight + self.trend_efficiency_weight <= 0:
+            raise ValueError("trend weights must have a positive sum")
+        if min(self.markout_spread_slope, self.markout_size_slope, self.markout_cooldown_slope) <= 0:
+            raise ValueError("markout slopes must be strictly positive")
+        if self.markout_alpha <= 0 or self.markout_alpha > 1:
+            raise ValueError("markout_alpha must be in (0, 1]")
+        if not (
+            self.grid_depth_min <= self.grid_depth_max
+            and self.markout_spread_min <= self.markout_spread_max
+            and self.markout_size_min <= self.markout_size_max
+            and self.markout_cooldown_min <= self.markout_cooldown_max
+        ):
+            raise ValueError("package coefficient clamps must be ordered min <= max")
 
         for name, value in (
             ("inventory_epsilon", self.inventory_epsilon),

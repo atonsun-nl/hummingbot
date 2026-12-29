@@ -95,18 +95,23 @@ def normalize_timestamp(value: object) -> int:
     return timestamp
 
 
-def grid_rebuild_required(previous: GridGeometry, current: GridGeometry) -> bool:
+def grid_rebuild_required(
+    previous: GridGeometry,
+    current: GridGeometry,
+    atr_fraction: Decimal = Decimal("0.5"),
+    price_change: Decimal = Decimal("0.15"),
+) -> bool:
     if previous.direction != current.direction:
         return True
     atr_distance = current.execution_mid * current.natr
-    if abs(current.execution_mid - previous.execution_mid) > Decimal("0.5") * atr_distance:
+    if abs(current.execution_mid - previous.execution_mid) > atr_fraction * atr_distance:
         return True
     for old, new in (
         (previous.start_price, current.start_price),
         (previous.end_price, current.end_price),
         (previous.limit_price, current.limit_price),
     ):
-        if old <= ZERO or abs(new - old) / old > Decimal("0.15"):
+        if old <= ZERO or abs(new - old) / old > price_change:
             return True
     return False
 
@@ -182,7 +187,24 @@ class AncientFinchV2(StrategyV2Base):
         self.state_machine = AncientFinchStateMachine(config)
         self.ledger = StrategyLedger(config.strategy_initial_equity_quote)
         self.inventory_guard = InventoryGuard()
-        self.markout = MarkoutTracker(min_samples=config.min_markout_samples)
+        self.markout = MarkoutTracker(
+            min_samples=config.min_markout_samples,
+            alpha=config.markout_alpha,
+            weight_1s=config.markout_weight_1s,
+            weight_5s=config.markout_weight_5s,
+            weight_15s=config.markout_weight_15s,
+            weight_30s=config.markout_weight_30s,
+            deadzone=config.markout_deadzone,
+            spread_slope=config.markout_spread_slope,
+            size_slope=config.markout_size_slope,
+            cooldown_slope=config.markout_cooldown_slope,
+            spread_min=config.markout_spread_min,
+            spread_max=config.markout_spread_max,
+            size_min=config.markout_size_min,
+            size_max=config.markout_size_max,
+            cooldown_min=config.markout_cooldown_min,
+            cooldown_max=config.markout_cooldown_max,
+        )
         self.risk_manager = RiskManager(config)
         self.net_guard = NetPositionGuard(persist=self._persist_reservations)
 
@@ -1013,7 +1035,7 @@ class AncientFinchV2(StrategyV2Base):
             self.config.expected_open_fee_rate_override
             + self.config.expected_close_fee_rate_override
             + self.config.execution_edge_buffer,
-            Decimal("0.35") * metrics.natr,
+            self.config.natr_spread_fraction * metrics.natr,
         )
         buy_markout = self.markout.multipliers(FillSide.BUY)
         sell_markout = self.markout.multipliers(FillSide.SELL)

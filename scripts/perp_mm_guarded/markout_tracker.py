@@ -101,6 +101,20 @@ class MarkoutTracker:
     alpha: Decimal = Decimal("0.10")
     min_samples: int = 20
     capture_tolerance_seconds: Decimal = Decimal("0.5")
+    weight_1s: Decimal = Decimal("0.10")
+    weight_5s: Decimal = Decimal("0.40")
+    weight_15s: Decimal = Decimal("0.30")
+    weight_30s: Decimal = Decimal("0.20")
+    deadzone: Decimal = Decimal("2")
+    spread_slope: Decimal = Decimal("5")
+    size_slope: Decimal = Decimal("10")
+    cooldown_slope: Decimal = Decimal("5")
+    spread_min: Decimal = Decimal("1")
+    spread_max: Decimal = Decimal("2")
+    size_min: Decimal = Decimal("0.25")
+    size_max: Decimal = Decimal("1")
+    cooldown_min: Decimal = Decimal("1")
+    cooldown_max: Decimal = Decimal("3")
     buy_ewma: Optional[Decimal] = None
     sell_ewma: Optional[Decimal] = None
     buy_samples: int = 0
@@ -159,7 +173,8 @@ class MarkoutTracker:
         markout = Decimal("10000") * observation.side.sign * (mid_price / observation.fill_price - Decimal("1"))
         observation.captured_horizons[horizon_seconds] = markout
         if not observation.remaining_horizons_seconds:
-            aggregate = sum((WEIGHTS[horizon] * observation.captured_horizons[horizon] for horizon in HORIZONS), ZERO)
+            weights = self._weights()
+            aggregate = sum((weights[horizon] * observation.captured_horizons[horizon] for horizon in HORIZONS), ZERO)
             self._record_aggregate(observation.side, aggregate)
             self.completed_fill_ids.add(fill_id)
             del self.pending[fill_id]
@@ -234,13 +249,23 @@ class MarkoutTracker:
     def multipliers(self, side: FillSide) -> MarkoutMultipliers:
         markout = self.buy_ewma if side == FillSide.BUY else self.sell_ewma
         samples = self.buy_samples if side == FillSide.BUY else self.sell_samples
-        if markout is None or samples < self.min_samples or markout >= Decimal("-2"):
+        if markout is None or samples < self.min_samples or markout >= -self.deadzone:
             return MarkoutMultipliers()
-        adverse_excess = -markout - Decimal("2")
-        spread = min(Decimal("2"), max(Decimal("1"), Decimal("1") + adverse_excess / Decimal("5")))
-        size = min(Decimal("1"), max(Decimal("0.25"), Decimal("1") - adverse_excess / Decimal("10")))
-        cooldown = min(Decimal("3"), max(Decimal("1"), Decimal("1") + adverse_excess / Decimal("5")))
+        adverse_excess = -markout - self.deadzone
+        spread = min(self.spread_max, max(self.spread_min, self.spread_min + adverse_excess / self.spread_slope))
+        size = min(self.size_max, max(self.size_min, self.size_max - adverse_excess / self.size_slope))
+        cooldown = min(
+            self.cooldown_max,
+            max(self.cooldown_min, self.cooldown_min + adverse_excess / self.cooldown_slope),
+        )
         return MarkoutMultipliers(spread=spread, size=size, cooldown=cooldown)
+
+    def _weights(self) -> Dict[int, Decimal]:
+        raw = {1: self.weight_1s, 5: self.weight_5s, 15: self.weight_15s, 30: self.weight_30s}
+        total = sum(raw.values(), ZERO)
+        if total <= ZERO:
+            return dict(WEIGHTS)
+        return {horizon: weight / total for horizon, weight in raw.items()}
 
     def to_dict(self) -> dict:
         return {

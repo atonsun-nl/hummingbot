@@ -97,7 +97,10 @@ class TrendEngine:
         eps = float(self.config.trend_epsilon)
         asymmetry = (up_energy - down_energy) / (up_energy + down_energy + eps)
         signed_efficiency = (window[-1] - window[0]) / max(path, eps)
-        score = 0.60 * asymmetry + 0.40 * signed_efficiency
+        asymmetry_weight = float(self.config.trend_asymmetry_weight)
+        efficiency_weight = float(self.config.trend_efficiency_weight)
+        weight_sum = asymmetry_weight + efficiency_weight
+        score = (asymmetry_weight * asymmetry + efficiency_weight * signed_efficiency) / weight_sum
         score = max(-1.0, min(1.0, score))
         if not all(math.isfinite(item) for item in (score, asymmetry, signed_efficiency)):
             raise TrendDataError("trend components are not finite")

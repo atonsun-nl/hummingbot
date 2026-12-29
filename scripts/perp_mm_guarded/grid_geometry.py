@@ -64,24 +64,28 @@ def calculate_grid_geometry(
     if atr_frac < 0:
         raise GridGeometryError("NATR must be non-negative")
 
-    g = _clamp(Decimal("1") + Decimal("0.25") * abs(zscore), Decimal("1"), Decimal("1.75"))
+    g = _clamp(
+        config.grid_depth_min + config.grid_depth_z_slope * abs(zscore),
+        config.grid_depth_min,
+        config.grid_depth_max,
+    )
     open_rate = max(_dec(open_fee, "open_fee"), Decimal("0"))
     close_rate = max(_dec(close_fee, "close_fee"), Decimal("0"))
     round_trip = open_rate + close_rate
-    min_spread = max(Decimal("2") * tick / price, Decimal("0.5") * atr_frac)
-    take_profit = max(Decimal("0.75") * atr_frac, round_trip + config.execution_edge_buffer)
+    min_spread = max(config.grid_min_spread_ticks * tick / price, config.grid_min_spread_atr * atr_frac)
+    take_profit = max(config.grid_take_profit_atr * atr_frac, round_trip + config.execution_edge_buffer)
 
     if side == GridDirection.LONG:
-        start = price * (Decimal("1") - Decimal("3.0") * atr_frac * g)
-        end = price * (Decimal("1") + Decimal("0.35") * atr_frac)
-        limit = price * (Decimal("1") - Decimal("4.5") * atr_frac * g)
+        start = price * (Decimal("1") - config.grid_far_atr * atr_frac * g)
+        end = price * (Decimal("1") + config.grid_near_atr * atr_frac)
+        limit = price * (Decimal("1") - config.grid_stop_atr * atr_frac * g)
         stop = limit * (Decimal("1") - config.stop_slippage_buffer)
         if not (limit < start < end):
             raise GridGeometryError("LONG grid must satisfy limit < start < end")
     else:
-        start = price * (Decimal("1") - Decimal("0.35") * atr_frac)
-        end = price * (Decimal("1") + Decimal("3.0") * atr_frac * g)
-        limit = price * (Decimal("1") + Decimal("4.5") * atr_frac * g)
+        start = price * (Decimal("1") - config.grid_near_atr * atr_frac)
+        end = price * (Decimal("1") + config.grid_far_atr * atr_frac * g)
+        limit = price * (Decimal("1") + config.grid_stop_atr * atr_frac * g)
         stop = limit * (Decimal("1") + config.stop_slippage_buffer)
         if not (start < end < limit):
             raise GridGeometryError("SHORT grid must satisfy start < end < limit")
