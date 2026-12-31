@@ -2,10 +2,10 @@ import hashlib
 import random
 import time
 from decimal import Decimal
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 import base58
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.core.data_type.common import TradeType
@@ -17,6 +17,12 @@ class ExecutorConfigBase(BaseModel):
                   "xemm_executor", "arbitrage_executor", "twap_executor", "lp_executor"]
     timestamp: Optional[float] = None
     controller_id: str = "main"
+    # Runtime hooks for controllers that enforce limits at order dispatch.
+    _request_guard: Optional[Callable] = PrivateAttr(default=None)
+    _close_quantity: Optional[Callable] = PrivateAttr(default=None)
+    _on_order_submitted: Optional[Callable] = PrivateAttr(default=None)
+    _on_fill: Optional[Callable] = PrivateAttr(default=None)
+    _entry_expired: Optional[Callable] = PrivateAttr(default=None)
 
     @field_validator("timestamp", mode="before")
     @classmethod

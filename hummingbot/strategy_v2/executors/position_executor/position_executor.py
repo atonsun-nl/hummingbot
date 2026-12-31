@@ -60,6 +60,34 @@ class PositionExecutor(ExecutorBase):
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
         self._total_executed_amount_backup: Decimal = Decimal("0")
+        self._previous_close_orders: Dict[str, TrackedOrder] = {}
+
+    def _previous_close_orders_map(self) -> Dict[str, TrackedOrder]:
+        orders = getattr(self, "_previous_close_orders", None)
+        if orders is None:
+            orders = {}
+            self._previous_close_orders = orders
+        return orders
+
+    def _archive_close_order(self, tracked: Optional[TrackedOrder]) -> None:
+        previous = self._previous_close_orders_map()
+        if tracked and tracked.order_id and tracked.order_id not in previous:
+            previous[tracked.order_id] = tracked
+
+    def _all_close_orders(self) -> List[TrackedOrder]:
+        previous = self._previous_close_orders_map()
+        orders = list(previous.values())
+        if self._close_order and self._close_order.order_id not in previous:
+            orders.append(self._close_order)
+        return orders
+
+    @staticmethod
+    def _order_executed_quote(tracked: TrackedOrder) -> Decimal:
+        if tracked.executed_amount_quote > Decimal("0"):
+            return tracked.executed_amount_quote
+        if tracked.executed_amount_base > Decimal("0"):
+            return tracked.executed_amount_base * tracked.average_executed_price
+        return Decimal("0")
 
     @property
     def is_perpetual(self) -> bool:
@@ -122,7 +150,7 @@ class PositionExecutor(ExecutorBase):
 
         :return: The filled amount of the close order if it exists, otherwise 0.
         """
-        return self._close_order.executed_amount_base if self._close_order else Decimal("0")
+        return sum((order.executed_amount_base for order in self._all_close_orders()), Decimal("0"))
 
     @property
     def close_filled_amount_quote(self) -> Decimal:
@@ -131,6 +159,8 @@ class PositionExecutor(ExecutorBase):
 
         :return: The filled amount of the close order in quote currency.
         """
+        if self._previous_close_orders_map():
+            return sum((self._order_executed_quote(order) for order in self._all_close_orders()), Decimal("0"))
         return self.close_filled_amount * self.close_price
 
     @property
@@ -195,6 +225,13 @@ class PositionExecutor(ExecutorBase):
 
         :return: The close price.
         """
+        if self._previous_close_orders_map():
+            closed_base = self.close_filled_amount
+            if closed_base > Decimal("0") and ((self._close_order and self._close_order.is_done) or self.amount_to_close <= Decimal("0")):
+                return self.close_filled_amount_quote / closed_base
+            if closed_base > Decimal("0") and self.open_filled_amount > Decimal("0"):
+                remaining = max(Decimal("0"), self.open_filled_amount - closed_base)
+                return (self.close_filled_amount_quote + remaining * self.current_market_price) / (closed_base + remaining)
         if self._close_order and self._close_order.is_done:
             return self._close_order.average_executed_price
         else:
@@ -218,7 +255,7 @@ class PositionExecutor(ExecutorBase):
         reduce-only flag) so buys and sells net freely. HEDGE mode keeps ``PositionAction.CLOSE`` because long
         and short positions are tracked separately and the close must target the right side.
         """
-        if self.is_perpetual:
+        if self.is_perpetual and self.config._close_quantity is None:
             connector = self.connectors[self.config.connector_name]
             if connector.position_mode == PositionMode.ONEWAY:
                 return PositionAction.OPEN
@@ -246,6 +283,14 @@ class PositionExecutor(ExecutorBase):
 
         :return: The trade pnl in quote asset.
         """
+        if (self._previous_close_orders_map() and self.open_filled_amount != Decimal("0")
+                and self.close_type not in [CloseType.FAILED, CloseType.POSITION_HOLD]):
+            remaining = max(Decimal("0"), self.open_filled_amount - self.close_filled_amount)
+            close_quote = self.close_filled_amount_quote
+            if remaining > Decimal("0"):
+                close_quote += remaining * self.current_market_price
+            open_quote = self.open_filled_amount_quote
+            return close_quote - open_quote if self.config.side == TradeType.BUY else open_quote - close_quote
         return self.trade_pnl_pct * self.open_filled_amount * self.entry_price
 
     def get_net_pnl_quote(self) -> Decimal:
@@ -262,10 +307,17 @@ class PositionExecutor(ExecutorBase):
 
         :return: The cumulative fees in quote asset.
         """
-        orders = [self._open_order, self._close_order]
-        if self._take_profit_limit_order and self._take_profit_limit_order != self._close_order:
-            orders.append(self._take_profit_limit_order)
-        return sum([order.cum_fees_quote for order in orders if order])
+        orders: List[TrackedOrder] = []
+        seen = set()
+        for order in (self._open_order, *self._all_close_orders(), self._take_profit_limit_order):
+            if not order:
+                continue
+            key = order.order_id if order.order_id is not None else id(order)
+            if key in seen:
+                continue
+            seen.add(key)
+            orders.append(order)
+        return sum((order.cum_fees_quote for order in orders), Decimal("0"))
 
     def get_net_pnl_pct(self) -> Decimal:
         """
@@ -315,6 +367,8 @@ class PositionExecutor(ExecutorBase):
         """
         if self.status == RunnableStatus.RUNNING:
             self.control_open_order()
+            if self.status != RunnableStatus.RUNNING:
+                return
             self.control_barriers()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
@@ -350,12 +404,19 @@ class PositionExecutor(ExecutorBase):
                 self.stop()
             else:
                 await self.control_close_order()
-                self._current_retries += 1
+                if self.config._request_guard is None:
+                    self._current_retries += 1
         else:
             self.cancel_open_orders()
         await self._sleep(5.0)
 
+    def _guarded_close_amount(self) -> Optional[Decimal]:
+        connector = self.connectors[self.config.connector_name]
+        return self.config._close_quantity(connector, self.close_order_side, self.amount_to_close)
+
     def open_and_close_volume_match(self):
+        if self.config._close_quantity is not None:
+            return self._guarded_close_amount() == Decimal("0")
         if self.open_filled_amount == Decimal("0"):
             return True
         else:
@@ -367,17 +428,23 @@ class PositionExecutor(ExecutorBase):
         completed, it stops the executor. If the close order is not placed, it places the close order. If the close order
         is not filled, it waits for the close order to be filled and requests the order information to the connector.
         """
+        if self._close_order and self.config._request_guard is not None and self._close_order.is_done:
+            self._archive_close_order(self._close_order)
+            self._close_order = None
         if self._close_order:
             in_flight_order = self.get_in_flight_order(self.config.connector_name,
                                                        self._close_order.order_id) if not self._close_order.order else self._close_order.order
             if in_flight_order:
                 self._close_order.order = in_flight_order
                 connector = self.connectors[self.config.connector_name]
+                guard = self.config._request_guard
+                if guard is not None and not guard("status", connector):
+                    return
                 await connector._update_orders_with_error_handler(
                     orders=[in_flight_order],
                     error_handler=connector._handle_update_error_for_lost_order)
                 self.logger().info("Waiting for close order to be filled")
-            else:
+            elif self.config._request_guard is None:
                 self._failed_orders.append(self._close_order)
                 self._close_order = None
         else:
@@ -446,6 +513,24 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        connector = self.connectors[self.config.connector_name]
+        guard = self.config._request_guard
+        if guard is not None and not guard("entry", connector):
+            if (
+                self.config._entry_expired is not None
+                and self.config._entry_expired(connector)
+                and self._open_order is None
+                and self._close_order is None
+                and self._take_profit_limit_order is None
+                and self.open_filled_amount == Decimal("0")
+                and self.close_filled_amount == Decimal("0")
+                and self._total_executed_amount_backup == Decimal("0")
+                and all(order.is_done and order.executed_amount_base == Decimal("0") for order in self._failed_orders)
+            ):
+                self.close_type = CloseType.EXPIRED
+                self.close_timestamp = self._strategy.current_timestamp
+                self.stop()
+            return
         order_id = self.place_order(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
@@ -489,12 +574,23 @@ class PositionExecutor(ExecutorBase):
         :return: None
         """
         self.cancel_open_orders()
-        if self.amount_to_close >= self.trading_rules.min_order_size and close_type != CloseType.POSITION_HOLD:
+        amount = self.amount_to_close
+        guard = self.config._request_guard
+        if self.config._close_quantity is not None:
+            # A submitted open or close may still be awaiting its acknowledgement.
+            outstanding = any(order and not order.is_done for order in
+                              (self._open_order, self._close_order, self._take_profit_limit_order))
+            amount = None if outstanding else self._guarded_close_amount()
+        if amount is not None and amount >= self.trading_rules.min_order_size and close_type != CloseType.POSITION_HOLD:
+            if guard is not None and not guard("exit", self.connectors[self.config.connector_name]):
+                self.close_type = close_type
+                self._status = RunnableStatus.SHUTTING_DOWN
+                return
             order_id = self.place_order(
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
                 order_type=OrderType.MARKET,
-                amount=self.amount_to_close,
+                amount=amount,
                 price=price,
                 side=self.close_order_side,
                 position_action=self.close_position_action,
@@ -567,10 +663,18 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        amount = self.amount_to_close
+        if self.config._close_quantity is not None:
+            amount = self._guarded_close_amount()
+            if amount is None or amount < self.trading_rules.min_order_size:
+                return
+        guard = self.config._request_guard
+        if guard is not None and not guard("exit", self.connectors[self.config.connector_name]):
+            return
         order_id = self.place_order(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
-            amount=self.amount_to_close,
+            amount=amount,
             price=self.take_profit_price,
             order_type=self.config.triple_barrier_config.take_profit_order_type,
             position_action=self.close_position_action,
@@ -595,6 +699,9 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        guard = self.config._request_guard
+        if guard is not None and not guard("cancel", self.connectors[self.config.connector_name]):
+            return
         self._strategy.cancel(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
@@ -608,6 +715,9 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        guard = self.config._request_guard
+        if guard is not None and not guard("cancel", self.connectors[self.config.connector_name]):
+            return
         self._strategy.cancel(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
@@ -632,7 +742,7 @@ class PositionExecutor(ExecutorBase):
         """
         held = list(self._held_position_orders)
         seen = {order.get("client_order_id") for order in held}
-        for tracked in (self._open_order, self._close_order, self._take_profit_limit_order):
+        for tracked in (self._open_order, *self._all_close_orders(), self._take_profit_limit_order):
             if tracked and tracked.is_filled and tracked.order and tracked.order.client_order_id not in seen:
                 seen.add(tracked.order.client_order_id)
                 held.append(tracked.order.to_json())
@@ -653,6 +763,8 @@ class PositionExecutor(ExecutorBase):
             self._close_order.order = in_flight_order
         elif self._take_profit_limit_order and self._take_profit_limit_order.order_id == order_id:
             self._take_profit_limit_order.order = in_flight_order
+        elif order_id in self._previous_close_orders_map() and in_flight_order is not None:
+            self._previous_close_orders_map()[order_id].order = in_flight_order
 
     def process_order_created_event(self, _, market, event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
         """
@@ -668,14 +780,26 @@ class PositionExecutor(ExecutorBase):
         is not available.
         """
         self.update_tracked_orders_with_order_id(event.order_id)
+        tracked_orders = (self._open_order, self._close_order, self._take_profit_limit_order)
+        if self.config._on_fill is not None and any(
+            order and order.order_id == event.order_id for order in tracked_orders
+        ):
+            self.config._on_fill(event)
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
         This method is responsible for processing the order completed event. Here we will check if the id is one of the
         tracked orders and update the state
         """
+        order_id = event.order_id
+        tracked_orders = (self._open_order, self._close_order, self._take_profit_limit_order, *self._failed_orders)
+        if order_id not in self._previous_close_orders_map() and not any(
+            order is not None and order.order_id == order_id for order in tracked_orders
+        ):
+            return
+
         self._total_executed_amount_backup += event.base_asset_amount
-        self.update_tracked_orders_with_order_id(event.order_id)
+        self.update_tracked_orders_with_order_id(order_id)
 
         if self._take_profit_limit_order and self._take_profit_limit_order.order_id == event.order_id:
             self.close_type = CloseType.TAKE_PROFIT
@@ -687,9 +811,17 @@ class PositionExecutor(ExecutorBase):
         This method is responsible for processing the order canceled event
         """
         if self._close_order and event.order_id == self._close_order.order_id:
+            if (self.config._request_guard is not None
+                    or self._close_order.executed_amount_base > Decimal("0")
+                    or self._close_order.cum_fees_quote > Decimal("0")):
+                self._archive_close_order(self._close_order)
             self._failed_orders.append(self._close_order)
             self._close_order = None
         if self._open_order and event.order_id == self._open_order.order_id:
+            if self.config._request_guard is not None and self.open_filled_amount > 0:
+                # A partially filled entry owns exposure and cannot retry the original size.
+                self.early_stop()
+                return
             self._failed_orders.append(self._open_order)
             self._open_order = None
         if self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
@@ -702,11 +834,19 @@ class PositionExecutor(ExecutorBase):
         failed orders list.
         """
         if self._open_order and event.order_id == self._open_order.order_id:
+            if self.config._request_guard is not None and self.open_filled_amount > 0:
+                # A partially filled entry owns exposure and cannot retry the original size.
+                self.early_stop()
+                return
             self._failed_orders.append(self._open_order)
             self._open_order = None
             self.logger().error(f"Open order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
             self._current_retries += 1
         elif self._close_order and event.order_id == self._close_order.order_id:
+            if (self.config._request_guard is not None
+                    or self._close_order.executed_amount_base > Decimal("0")
+                    or self._close_order.cum_fees_quote > Decimal("0")):
+                self._archive_close_order(self._close_order)
             self._failed_orders.append(self._close_order)
             self._close_order = None
             self.logger().error(f"Close order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")

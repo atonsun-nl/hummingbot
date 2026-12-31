@@ -206,7 +206,7 @@ class OrderExecutor(ExecutorBase):
                 self._held_position_orders.append(self._order.order.to_json())
                 self._held_position_orders.extend([order.order.to_json() for order in self._partial_filled_orders])
                 self.stop()
-            else:
+            elif self.config._request_guard is None or self._order.is_done:
                 # Neither open nor filled — usually the created event never arrived
                 # (e.g. a stuck placement). Bounded wait, then force-stop with the
                 # exposure we know about instead of looping in SHUTTING_DOWN forever.
@@ -245,6 +245,21 @@ class OrderExecutor(ExecutorBase):
             self.stop()
             return
         connector = self.connectors[self.config.connector_name]
+        if self.config._close_quantity is not None:
+            remaining = self.config._close_quantity(connector, self.config.side, remaining)
+            if remaining is None:
+                return
+            if remaining <= Decimal("0"):
+                if self._partial_filled_orders:
+                    self._held_position_orders = self._collect_held_position_orders()
+                    self.close_type = CloseType.POSITION_HOLD
+                else:
+                    self.close_type = CloseType.EARLY_STOP
+                self.stop()
+                return
+        guard = self.config._request_guard
+        if guard is not None and not guard("exit", connector):
+            return
         if isinstance(connector, GatewayBase):
             # Straight to the connector, because the strategy's buy/sell carries no
             # place for a slippage tolerance and a Gateway order is a swap against a
@@ -268,6 +283,8 @@ class OrderExecutor(ExecutorBase):
                 position_action=self.config.position_action,
             )
         self._order = TrackedOrder(order_id=order_id)
+        if self.config._on_order_submitted is not None:
+            self.config._on_order_submitted(order_id)
         self.logger().debug(
             f"Executor ID: {self.config.id} - Placing order {order_id} "
             f"(remaining: {remaining}, filled: {self.executed_amount_base}/{self.config.amount})"
@@ -337,6 +354,9 @@ class OrderExecutor(ExecutorBase):
         Cancel the current order.
         """
         if self._order and self._order.order and self._order.order.is_open:
+            guard = self.config._request_guard
+            if guard is not None and not guard("cancel", self.connectors[self.config.connector_name]):
+                return
             self._strategy.cancel(
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
@@ -365,6 +385,8 @@ class OrderExecutor(ExecutorBase):
         Process the order filled event.
         """
         self.update_tracked_order_with_order_id(event.order_id)
+        if self.config._on_fill is not None and (self._order and self._order.order_id == event.order_id):
+            self.config._on_fill(event)
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
